@@ -2,7 +2,7 @@
 
 [English](../en/README.md) · **简体中文**
 
-> 版本 0.1.0 · Rust 2021 + GPUI 0.2.2 · macOS / Windows
+> 版本 0.1.2 · Rust 2021 + GPUI 0.2.2 · macOS / Windows
 
 延时摄影助手（Timelapse Assistant）是一套独立的延时摄影后期工具。它把序列分析、关键帧调色、Holy Grail 曝光补偿、关键帧过渡、视觉去闪烁、XMP 边车导出与视频渲染放进同一个桌面程序，不依赖 Lightroom、After Effects、Java 或外部脚本。
 

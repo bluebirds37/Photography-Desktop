@@ -31,7 +31,7 @@ Requirements:
 
 Download a prebuilt package or build from source:
 
-- [Windows x64](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.1) · [macOS arm64](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.0)
+- [Windows x64](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.2) · [macOS arm64](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.0)
 - The macOS app is unsigned. Right-click and choose Open on first launch.
 
 Build from source:

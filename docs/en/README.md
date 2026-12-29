@@ -2,7 +2,7 @@
 
 **English** · [简体中文](../zh/README.md)
 
-> Version 0.1.0 · Rust 2021 + GPUI 0.2.2 · macOS / Windows
+> Version 0.1.2 · Rust 2021 + GPUI 0.2.2 · macOS / Windows
 
 Timelapse Assistant is a standalone timelapse post-production suite. It brings sequence analysis, keyframe grading, Holy Grail exposure compensation, keyframe transitions, visual deflicker, XMP sidecars and video rendering into one desktop application — no Lightroom, After Effects, Java or external scripts required.
 

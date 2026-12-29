@@ -31,7 +31,7 @@
 
 下载预编译包或从源码构建：
 
-- [Windows x64 下载](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.1) · [macOS arm64 下载](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.0)
+- [Windows x64 下载](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.2) · [macOS arm64 下载](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.0)
 - macOS 应用未签名，首次启动请右键 →「打开」。
 
 从源码构建：

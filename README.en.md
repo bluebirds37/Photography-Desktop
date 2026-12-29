@@ -16,7 +16,7 @@ A standalone timelapse post-production suite built with **Rust + GPUI**. It comb
 - **Visual deflicker**: renders graded thumbnails, measures luminance, applies LOESS smoothing and writes EV corrections. Accuracy, smoothing, multi-pass and constant modes.
 - **XMP sidecars**: Adobe Camera Raw compatible `crs:*` fields plus this project's workflow markers; unrelated metadata in existing sidecars is preserved.
 - **Rendering**: parallel frame rendering, 1080p/4K/vertical, 24/25/30/60 fps, H.264/H.265/ProRes. Advanced export supports CRF quality mode or target bitrate (VBR), fast/balanced/high-quality encoder presets, motion blur, sharpening and optional frame export.
-- **Managed FFmpeg**: first launch imports a system FFmpeg or downloads a fast mirror build; Settings can download the latest build, install from an archive, switch and uninstall versions.
+- **Managed FFmpeg**: uses an available FFmpeg or downloads a fast mirror build; Settings can download the latest build, install from an archive, switch and uninstall versions.
 - **Dark chrome**: custom titlebar with native window controls (minimize/maximize/close).
 - **Project persistence**: `.lrtassist/project.json` and thumbnail cache under `.lrtassist/thumbs`.
 - **Headless CLI** (`tlcore`) for batch processing, automated tests and CI rendering.
@@ -33,7 +33,7 @@ Requirements:
 
 - Windows 10/11
 - Stable Rust (when building from source)
-- FFmpeg is optional; the app imports a system build or downloads one on first launch
+- FFmpeg is optional; the app uses a system build or downloads one automatically
 
 Build from source:
 
@@ -73,11 +73,11 @@ target/release/tlcore.exe render ./.demo ./out.mp4
 
 ## UI
 
-- **Top bar**: open folder, save, rescan, workflow status, FFmpeg status, render, settings.
+- **Top bar**: open folder, save, rescan, workflow status, render, settings.
 - **Left panel**: sequence list with thumbnails, exposure correction, luminance and keyframe markers.
 - **Center**: preview, luminance/exposure curves, keyframe markers, playback and frame navigation.
 - **Right panel**: Adjust, Tools and Render pages; Settings opens from the top bar.
-- **Settings**: install, import, switch and uninstall FFmpeg components.
+- **Settings**: install, switch and uninstall FFmpeg components.
 
 ## FFmpeg components
 
@@ -91,10 +91,10 @@ Each version is stored in `components/ffmpeg/<version>/` with `ffmpeg.exe`, `ffp
 
 First launch:
 
-1. Import a system FFmpeg from `PATH` or common install directories when available.
+1. Use an available FFmpeg from `PATH` or common install directories directly.
 2. Otherwise install FFmpeg 4.1.0 from a fast mirror.
 3. Fall back to the latest official essentials build if the mirror fails.
-4. Settings can download the latest build, install from ZIP/TGZ, import a system copy, switch, uninstall or fall back to system FFmpeg.
+4. Settings can download the latest build, install from ZIP/TGZ, switch and uninstall managed versions.
 
 ## CLI
 

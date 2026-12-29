@@ -22,6 +22,28 @@ pub struct Adjustments {
     pub blacks: f32,
     pub saturation: f32,
     pub vibrance: f32,
+    pub hsl: [[f32; 3]; 8],
+    pub texture: f32,
+    pub clarity: f32,
+    pub dehaze: f32,
+    pub vignette: f32,
+    pub grain: f32,
+    pub sharpen: f32,
+    pub noise: f32,
+    pub color_noise: f32,
+    pub curve_shadows: f32,
+    pub curve_darks: f32,
+    pub curve_lights: f32,
+    pub curve_highlights: f32,
+    pub shadow_hue: f32,
+    pub shadow_sat: f32,
+    pub mid_hue: f32,
+    pub mid_sat: f32,
+    pub light_hue: f32,
+    pub light_sat: f32,
+    pub balance: f32,
+    pub crop: f32,
+    pub angle: f32,
     /// Deflicker correction in EV, computed by the analysis engine.
     pub deflicker: f32,
 }
@@ -36,7 +58,7 @@ impl Adjustments {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ImageEntry {
     pub file_name: String,
@@ -92,9 +114,93 @@ pub enum AdjustColumn {
     Blacks,
     Saturation,
     Vibrance,
+    Texture,
+    Clarity,
+    Dehaze,
+    Vignette,
+    Grain,
+    Sharpen,
+    Noise,
+    ColorNoise,
+    CurveShadows,
+    CurveDarks,
+    CurveLights,
+    CurveHighlights,
+    ShadowHue,
+    ShadowSat,
+    MidHue,
+    MidSat,
+    LightHue,
+    LightSat,
+    Balance,
+    Crop,
+    Angle,
+    Hsl(usize, usize),
 }
 
+pub const COLOR_NAMES: [&str; 8] = ["红", "橙", "黄", "绿", "青", "蓝", "紫", "洋红"];
+pub const COLOR_TAGS: [&str; 8] = [
+    "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta",
+];
 impl AdjustColumn {
+    pub const ALL: &'static [Self] = &[
+        Self::Exposure,
+        Self::Temperature,
+        Self::Tint,
+        Self::Contrast,
+        Self::Highlights,
+        Self::Shadows,
+        Self::Whites,
+        Self::Blacks,
+        Self::Saturation,
+        Self::Vibrance,
+        Self::Texture,
+        Self::Clarity,
+        Self::Dehaze,
+        Self::Vignette,
+        Self::Grain,
+        Self::Sharpen,
+        Self::Noise,
+        Self::ColorNoise,
+        Self::CurveShadows,
+        Self::CurveDarks,
+        Self::CurveLights,
+        Self::CurveHighlights,
+        Self::ShadowHue,
+        Self::ShadowSat,
+        Self::MidHue,
+        Self::MidSat,
+        Self::LightHue,
+        Self::LightSat,
+        Self::Balance,
+        Self::Crop,
+        Self::Angle,
+        Self::Hsl(0, 0),
+        Self::Hsl(0, 1),
+        Self::Hsl(0, 2),
+        Self::Hsl(1, 0),
+        Self::Hsl(1, 1),
+        Self::Hsl(1, 2),
+        Self::Hsl(2, 0),
+        Self::Hsl(2, 1),
+        Self::Hsl(2, 2),
+        Self::Hsl(3, 0),
+        Self::Hsl(3, 1),
+        Self::Hsl(3, 2),
+        Self::Hsl(4, 0),
+        Self::Hsl(4, 1),
+        Self::Hsl(4, 2),
+        Self::Hsl(5, 0),
+        Self::Hsl(5, 1),
+        Self::Hsl(5, 2),
+        Self::Hsl(6, 0),
+        Self::Hsl(6, 1),
+        Self::Hsl(6, 2),
+        Self::Hsl(7, 0),
+        Self::Hsl(7, 1),
+        Self::Hsl(7, 2),
+    ];
+
     pub fn get(self, a: &Adjustments) -> f32 {
         match self {
             Self::Exposure => a.exposure,
@@ -107,6 +213,28 @@ impl AdjustColumn {
             Self::Blacks => a.blacks,
             Self::Saturation => a.saturation,
             Self::Vibrance => a.vibrance,
+            Self::Texture => a.texture,
+            Self::Clarity => a.clarity,
+            Self::Dehaze => a.dehaze,
+            Self::Vignette => a.vignette,
+            Self::Grain => a.grain,
+            Self::Sharpen => a.sharpen,
+            Self::Noise => a.noise,
+            Self::ColorNoise => a.color_noise,
+            Self::CurveShadows => a.curve_shadows,
+            Self::CurveDarks => a.curve_darks,
+            Self::CurveLights => a.curve_lights,
+            Self::CurveHighlights => a.curve_highlights,
+            Self::ShadowHue => a.shadow_hue,
+            Self::ShadowSat => a.shadow_sat,
+            Self::MidHue => a.mid_hue,
+            Self::MidSat => a.mid_sat,
+            Self::LightHue => a.light_hue,
+            Self::LightSat => a.light_sat,
+            Self::Balance => a.balance,
+            Self::Crop => a.crop,
+            Self::Angle => a.angle,
+            Self::Hsl(i, j) => a.hsl[i][j],
         }
     }
 
@@ -122,6 +250,28 @@ impl AdjustColumn {
             Self::Blacks => a.blacks = v,
             Self::Saturation => a.saturation = v,
             Self::Vibrance => a.vibrance = v,
+            Self::Texture => a.texture = v,
+            Self::Clarity => a.clarity = v,
+            Self::Dehaze => a.dehaze = v,
+            Self::Vignette => a.vignette = v,
+            Self::Grain => a.grain = v,
+            Self::Sharpen => a.sharpen = v,
+            Self::Noise => a.noise = v,
+            Self::ColorNoise => a.color_noise = v,
+            Self::CurveShadows => a.curve_shadows = v,
+            Self::CurveDarks => a.curve_darks = v,
+            Self::CurveLights => a.curve_lights = v,
+            Self::CurveHighlights => a.curve_highlights = v,
+            Self::ShadowHue => a.shadow_hue = v,
+            Self::ShadowSat => a.shadow_sat = v,
+            Self::MidHue => a.mid_hue = v,
+            Self::MidSat => a.mid_sat = v,
+            Self::LightHue => a.light_hue = v,
+            Self::LightSat => a.light_sat = v,
+            Self::Balance => a.balance = v,
+            Self::Crop => a.crop = v,
+            Self::Angle => a.angle = v,
+            Self::Hsl(i, j) => a.hsl[i][j] = v,
         }
     }
 
@@ -137,21 +287,47 @@ impl AdjustColumn {
             Self::Blacks => "黑色",
             Self::Saturation => "饱和度",
             Self::Vibrance => "自然饱和度",
+            Self::Texture => "纹理",
+            Self::Clarity => "清晰度",
+            Self::Dehaze => "去朦胧",
+            Self::Vignette => "暗角",
+            Self::Grain => "颗粒",
+            Self::Sharpen => "锐化",
+            Self::Noise => "明度降噪",
+            Self::ColorNoise => "彩色降噪",
+            Self::CurveShadows => "阴影",
+            Self::CurveDarks => "暗调",
+            Self::CurveLights => "亮调",
+            Self::CurveHighlights => "高光",
+            Self::ShadowHue => "阴影色相",
+            Self::ShadowSat => "阴影饱和",
+            Self::MidHue => "中调色相",
+            Self::MidSat => "中调饱和",
+            Self::LightHue => "高光色相",
+            Self::LightSat => "高光饱和",
+            Self::Balance => "平衡",
+            Self::Crop => "裁切缩放",
+            Self::Angle => "矫正角度",
+            Self::Hsl(_, j) => ["色相", "饱和度", "明度"][j],
         }
     }
 
     pub fn range(self) -> (f32, f32, f32) {
         match self {
             Self::Exposure => (-5.0, 5.0, 0.05),
-            Self::Temperature => (-100.0, 100.0, 1.0),
-            Self::Tint => (-100.0, 100.0, 1.0),
-            Self::Contrast => (-100.0, 100.0, 1.0),
-            Self::Highlights => (-100.0, 100.0, 1.0),
-            Self::Shadows => (-100.0, 100.0, 1.0),
-            Self::Whites => (-100.0, 100.0, 1.0),
-            Self::Blacks => (-100.0, 100.0, 1.0),
-            Self::Saturation => (-100.0, 100.0, 1.0),
-            Self::Vibrance => (-100.0, 100.0, 1.0),
+            Self::Grain => (0.0, 100.0, 1.0),
+            Self::Sharpen => (0.0, 100.0, 1.0),
+            Self::Noise => (0.0, 100.0, 1.0),
+            Self::ColorNoise => (0.0, 100.0, 1.0),
+            Self::ShadowHue => (0.0, 360.0, 1.0),
+            Self::ShadowSat => (0.0, 100.0, 1.0),
+            Self::MidHue => (0.0, 360.0, 1.0),
+            Self::MidSat => (0.0, 100.0, 1.0),
+            Self::LightHue => (0.0, 360.0, 1.0),
+            Self::LightSat => (0.0, 100.0, 1.0),
+            Self::Crop => (0.0, 75.0, 1.0),
+            Self::Angle => (-45.0, 45.0, 0.1),
+            _ => (-100.0, 100.0, 1.0),
         }
     }
 }
@@ -339,6 +515,8 @@ pub struct Sequence {
     pub folder: PathBuf,
     pub name: String,
     pub images: Vec<ImageEntry>,
+    /// Frames removed from this project; source files and edits remain available for restoration.
+    pub excluded_images: Vec<ImageEntry>,
     pub settings: SequenceSettings,
     pub workflow: WorkflowState,
     pub render: RenderSettings,
@@ -353,6 +531,7 @@ impl Default for Sequence {
             folder: PathBuf::new(),
             name: String::new(),
             images: Vec::new(),
+            excluded_images: Vec::new(),
             settings: SequenceSettings::default(),
             workflow: WorkflowState::default(),
             render: RenderSettings::default(),
@@ -393,12 +572,53 @@ impl Sequence {
         let dir = Self::project_dir(&self.folder);
         std::fs::create_dir_all(&dir)?;
         self.saved_at = Some(chrono::Local::now().to_rfc3339());
-        let data = serde_json::to_vec_pretty(self)?;
         let path = dir.join(PROJECT_FILE);
         let tmp = dir.join(format!("{PROJECT_FILE}.tmp"));
-        std::fs::write(&tmp, data)?;
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        serde_json::to_writer_pretty(&mut writer, self)?;
+        std::io::Write::flush(&mut writer)?;
+        drop(writer);
         std::fs::rename(&tmp, &path)?;
         Ok(())
+    }
+
+    fn invalidate_sequence_workflow(&mut self) {
+        self.workflow = WorkflowState::default();
+    }
+
+    pub fn exclude_image(&mut self, index: usize) -> Option<String> {
+        if index >= self.images.len() {
+            return None;
+        }
+        let image = self.images.remove(index);
+        let name = image.file_name.clone();
+        self.excluded_images.retain(|entry| entry.file_name != name);
+        self.excluded_images.push(image);
+        self.invalidate_sequence_workflow();
+        Some(name)
+    }
+
+    pub fn restore_excluded(&mut self) -> usize {
+        let mut restored = 0;
+        let excluded = std::mem::take(&mut self.excluded_images);
+        for image in excluded {
+            if image.path(&self.folder).is_file()
+                && !self
+                    .images
+                    .iter()
+                    .any(|other| other.file_name == image.file_name)
+            {
+                self.images.push(image);
+                restored += 1;
+            } else {
+                self.excluded_images.push(image);
+            }
+        }
+        if restored > 0 {
+            self.sort_images();
+            self.invalidate_sequence_workflow();
+        }
+        restored
     }
 
     pub fn keyframe_indices(&self) -> Vec<usize> {

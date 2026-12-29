@@ -1,25 +1,23 @@
 use std::borrow::Cow;
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::unbounded;
 use gpui::prelude::*;
 use gpui::*;
-use image::{DynamicImage, RgbaImage};
+use smol::channel::{self, Receiver, Sender};
 
-use crate::core::analysis::{import_folder, thumb_abs_path, visual_curve_from_thumbs};
+use crate::core::agent::{self, Task as AgentTask};
+use crate::core::analysis::{import_folder, visual_curve_from_thumbs};
 use crate::core::deflicker::{compute_deflicker, flicker_score, DeflickerOptions};
 use crate::core::ffmpeg::{self, FfmpegStatus, InstallEvent, ManagedVersion};
 use crate::core::holy_grail::{apply_hg, apply_to_images, inputs, optimize_hg, HGOptions};
-use crate::core::image_pipeline::ToneTable;
 use crate::core::model::{
-    AdjustColumn, DeflickerAccuracy, EncoderPreset, ImageEntry, OutputCodec, OutputFormat,
-    RateControl, RenderSettings, Sequence, TransitionMode,
+    AdjustColumn, Adjustments, DeflickerAccuracy, EncoderPreset, ImageEntry, OutputCodec,
+    OutputFormat, RateControl, RenderSettings, Sequence, TransitionMode,
 };
-use crate::core::render::preview_frame;
 use crate::core::render::{default_output, render_sequence, RenderEvent};
 use crate::core::transition::interpolate_adjustments;
 use crate::core::xmp;
@@ -42,24 +40,30 @@ macro_rules! children {
     };
 }
 
+mod images;
+mod overlay;
+mod search;
+mod settings;
+mod shortcuts;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Adjust,
     Tools,
     Render,
-    Settings,
 }
 
 enum Msg {
+    ApiTest(u64, Result<String, String>),
+    Preset(usize, Result<crate::core::model::Adjustments, String>),
+    Agent(agent::Event),
+    AgentDone(Result<(), String>),
     PickFolder,
+    Wake,
     Folder(Option<PathBuf>),
     Imported(Result<Sequence, String>),
-    Preview {
-        generation: u64,
-        index: usize,
-        bytes: Vec<u8>,
-    },
-    Thumbs(Vec<Option<Vec<u8>>>),
+    Preview(u64, Result<Arc<RenderImage>, String>),
+    Thumbs(u64, images::Thumbnails),
     Progress {
         done: usize,
         total: usize,
@@ -67,7 +71,6 @@ enum Msg {
     },
     Render(RenderEvent),
     RenderFailed(String),
-    Toast(String),
     OutputPath(PathBuf),
     DeflickerDone {
         seq: Box<Sequence>,
@@ -78,11 +81,32 @@ enum Msg {
 }
 
 pub struct TimelapseApp {
+    agent_window: overlay::AgentWindow,
+    settings: Option<settings::Dialog>,
+    shortcuts: shortcuts::Shortcuts,
+    workspace_focus: FocusHandle,
+    search_focus: FocusHandle,
+    image_search: String,
+    search_selection: std::ops::Range<usize>,
+    search_marked: Option<std::ops::Range<usize>>,
+    settings_test: u64,
+    panel_scroll: [ScrollHandle; 3],
+    prompt: String,
+    prompt_focus: FocusHandle,
+    agent_running: bool,
+    before_agent: Option<Sequence>,
+    agent_status: String,
+    color_band: usize,
+    original_view: bool,
+    copied_adjustments: Option<Adjustments>,
+    preview_jobs: Sender<images::PreviewJob>,
     seq: Option<Sequence>,
     selected: usize,
     start_frame: Option<usize>,
-    preview: Option<Arc<Image>>,
-    thumbs: Vec<Option<Arc<Image>>>,
+    preview: Option<Arc<RenderImage>>,
+    thumbs: images::ThumbCache,
+    curves: Option<Arc<crate::ui::graph::Curves>>,
+    project_generation: u64,
     preview_generation: u64,
     playing: bool,
     last_play: Instant,
@@ -97,6 +121,10 @@ pub struct TimelapseApp {
     dirty: bool,
     last_save: Instant,
     auto_keyframe: bool,
+    key_count: String,
+    key_count_focus: FocusHandle,
+    key_count_selected: bool,
+    previous_keys: Option<(Vec<bool>, bool)>,
     deflicker_result: Option<(f32, f32)>,
     last_render: Option<PathBuf>,
     advanced_export: bool,
@@ -107,14 +135,49 @@ pub struct TimelapseApp {
 }
 
 impl TimelapseApp {
+    fn error_toast(&mut self, action: &str, error: &str) {
+        let message = format!("{action}失败: {error}");
+        if !matches!(error, "已取消" | "cancelled") {
+            log::error!("{message}");
+        }
+        self.toast = Some((message, Instant::now()));
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let (tx, rx) = unbounded();
+        let (tx, rx) = channel::bounded(64);
+        let (preview_jobs, previews) = channel::bounded(1);
+        let preview_tx = tx.clone();
+        std::thread::spawn(move || images::preview_worker(previews, preview_tx));
         let mut app = Self {
+            agent_window: Default::default(),
+            settings: None,
+            shortcuts: shortcuts::Shortcuts::load().unwrap_or_else(|error| {
+                log::error!("读取快捷键设置失败: {error:#}");
+                Default::default()
+            }),
+            workspace_focus: cx.focus_handle(),
+            search_focus: cx.focus_handle(),
+            image_search: String::new(),
+            search_selection: 0..0,
+            search_marked: None,
+            settings_test: 0,
+            panel_scroll: Default::default(),
+            preview_jobs,
+            original_view: false,
+            copied_adjustments: None,
+            prompt: "自然调色，保留高光细节，避免过度饱和".into(),
+            prompt_focus: cx.focus_handle(),
+            agent_running: false,
+            before_agent: None,
+            agent_status: String::new(),
+            color_band: 5,
             seq: None,
             selected: 0,
             start_frame: None,
             preview: None,
-            thumbs: Vec::new(),
+            thumbs: Default::default(),
+            curves: None,
+            project_generation: 0,
             preview_generation: 0,
             playing: false,
             last_play: Instant::now(),
@@ -129,6 +192,10 @@ impl TimelapseApp {
             dirty: false,
             last_save: Instant::now(),
             auto_keyframe: true,
+            key_count: "5".into(),
+            key_count_focus: cx.focus_handle(),
+            key_count_selected: false,
+            previous_keys: None,
             deflicker_result: None,
             last_render: None,
             advanced_export: true,
@@ -138,7 +205,6 @@ impl TimelapseApp {
             ffmpeg_busy: false,
         };
         app.start_loop(cx, rx);
-        app.refresh_ffmpeg();
         if ffmpeg::should_auto_install() {
             app.spawn_install(|tx| ffmpeg::auto_install(tx), cx);
         }
@@ -148,8 +214,19 @@ impl TimelapseApp {
                 "--tab" => {
                     app.tab = match args.get(i + 1).map(|s| s.as_str()) {
                         Some("tools") => Tab::Tools,
+                        Some("agent") => {
+                            app.agent_window.expanded = true;
+                            Tab::Adjust
+                        }
                         Some("render") => Tab::Render,
-                        Some("settings") => Tab::Settings,
+                        Some("settings") => {
+                            app.settings = Some(settings::Dialog::new(
+                                settings::Page::Api,
+                                app.shortcuts.clone(),
+                                cx,
+                            ));
+                            Tab::Adjust
+                        }
                         _ => Tab::Adjust,
                     };
                 }
@@ -171,36 +248,50 @@ impl TimelapseApp {
     }
 
     fn start_loop(&mut self, cx: &mut Context<Self>, rx: Receiver<Msg>) {
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(70))
-                .await;
-            let mut messages = Vec::new();
-            while let Ok(m) = rx.try_recv() {
-                messages.push(m);
-            }
-            let alive = cx
-                .update(|cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        for m in messages {
-                            this.handle(m, cx);
-                        }
-                        this.tick();
-                        cx.notify();
-                    });
+        cx.spawn(async move |this, cx| {
+            let mut delay = Duration::from_millis(200);
+            loop {
+                let message = smol::future::race(async { Some(rx.recv().await) }, async {
+                    Timer::after(delay).await;
+                    None
                 })
-                .is_ok();
-            if !alive {
-                break;
+                .await;
+                if matches!(message, Some(Err(_))) {
+                    break;
+                }
+                let Ok(next_delay) = this.update(cx, |this, cx| {
+                    let mut changed = false;
+                    if let Some(Ok(msg)) = message {
+                        this.handle(msg, cx);
+                        for msg in std::iter::from_fn(|| rx.try_recv().ok()).take(63) {
+                            this.handle(msg, cx);
+                        }
+                        changed = true;
+                    }
+                    let (tick_changed, next_delay) = this.tick();
+                    if changed || tick_changed {
+                        cx.notify();
+                    }
+                    next_delay
+                }) else {
+                    break;
+                };
+                delay = next_delay;
             }
         })
         .detach();
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> (bool, Duration) {
+        let mut changed = false;
+        let mut delay = Duration::from_millis(200);
         if let Some((_, at)) = &self.toast {
-            if at.elapsed() > Duration::from_secs(4) {
+            let remaining = Duration::from_secs(4).saturating_sub(at.elapsed());
+            if remaining.is_zero() {
                 self.toast = None;
+                changed = true;
+            } else if remaining <= Duration::from_millis(200) {
+                changed = true;
             }
         }
         if self.playing {
@@ -211,85 +302,171 @@ impl TimelapseApp {
                 .unwrap_or(25.0)
                 .max(1.0);
             let interval = Duration::from_secs_f32(1.0 / fps);
-            if self.last_play.elapsed() >= interval {
-                self.last_play = Instant::now();
+            let elapsed = self.last_play.elapsed();
+            if elapsed >= interval {
+                self.last_play = Instant::now() - (elapsed - interval).min(interval);
+                changed = true;
                 if let Some(seq) = &self.seq {
                     if !seq.images.is_empty() {
                         self.selected = (self.selected + 1) % seq.images.len();
                     }
                 }
             }
+            delay = interval
+                .saturating_sub(self.last_play.elapsed())
+                .max(Duration::from_millis(1));
         }
         if self.dirty && self.last_save.elapsed() > Duration::from_secs(2) && !self.busy {
             self.save_now();
+            changed = true;
         }
+        (changed, delay)
     }
 
     fn handle(&mut self, msg: Msg, cx: &mut Context<Self>) {
         match msg {
+            Msg::ApiTest(id, result) => {
+                if id == self.settings_test {
+                    if let Some(dialog) = self.settings.as_mut().filter(|dialog| dialog.testing) {
+                        dialog.testing = false;
+                        if let Err(error) = &result {
+                            log::error!("API 连接测试失败: {error}");
+                        }
+                        dialog.message = Some(result);
+                    }
+                }
+            }
+            Msg::Preset(index, result) => {
+                self.busy = false;
+                match result {
+                    Ok(adj) => {
+                        if let Some(im) = self.seq.as_mut().and_then(|s| s.images.get_mut(index)) {
+                            im.adj = adj;
+                            im.keyframe |= self.auto_keyframe;
+                            self.mark_dirty();
+                            self.original_view = false;
+                            self.request_preview(cx);
+                            self.status = "已应用 XMP 调色参数".into();
+                        }
+                    }
+                    Err(error) => {
+                        if error != "已取消" {
+                            log::error!("应用 XMP 失败: {error}");
+                        }
+                        self.toast = Some((error, Instant::now()));
+                    }
+                }
+            }
+            Msg::Agent(event) => match event {
+                agent::Event::Stage(stage) => {
+                    self.agent_status = stage.clone();
+                    self.status = stage;
+                    self.progress = None;
+                }
+                agent::Event::Graded(seq) => {
+                    self.before_agent = self.seq.replace(*seq);
+                    self.mark_dirty();
+                    self.agent_status = "调色已应用，可在调整页修改".into();
+                    self.request_preview(cx);
+                }
+                agent::Event::Render(RenderEvent::Finished { .. }) => {}
+                agent::Event::Render(event) => self.handle(Msg::Render(event), cx),
+                agent::Event::Finished(path) => {
+                    self.agent_status = format!("已导出 {}", path.display());
+                    self.last_render = Some(path);
+                }
+            },
+            Msg::AgentDone(result) => {
+                self.agent_running = false;
+                self.busy = false;
+                self.progress = None;
+                self.cancel = None;
+                if let Err(error) = result {
+                    if !matches!(error.as_str(), "已取消" | "cancelled") {
+                        log::error!("智能体任务失败: {error}");
+                    }
+                    self.agent_status = error;
+                }
+                self.status = self.agent_status.clone();
+                if self.dirty {
+                    self.save_now();
+                }
+            }
+            Msg::Wake => {}
             Msg::PickFolder => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
                     let picked = rfd::FileDialog::new()
                         .set_title("选择延时摄影序列文件夹")
                         .pick_folder();
-                    let _ = tx.send(Msg::Folder(picked));
+                    let _ = tx.send_blocking(Msg::Folder(picked));
                 });
             }
             Msg::Folder(Some(folder)) => self.import(folder, cx),
             Msg::Folder(None) => {}
             Msg::Imported(Ok(mut seq)) => {
+                self.previous_keys = None;
+                self.key_count = seq.images.len().min(5).to_string();
+                self.before_agent = None;
+                self.agent_status.clear();
+                self.last_render = None;
                 self.busy = false;
                 self.progress = None;
                 self.deflicker_result = None;
-                seq.sort_images();
+                if seq.sort_by_time {
+                    seq.sort_images();
+                }
                 self.status = format!("已载入 {} 张图像", seq.images.len());
                 let n = seq.images.len();
-                self.selected = self
+                let unchanged = self
+                    .seq
+                    .as_ref()
+                    .is_some_and(|old| old.folder == seq.folder && old.images == seq.images);
+                let selected = self
                     .start_frame
                     .take()
-                    .unwrap_or(0)
+                    .unwrap_or(if unchanged { self.selected } else { 0 })
                     .min(n.saturating_sub(1));
-                self.thumbs.clear();
-                let paths: Vec<Option<PathBuf>> = seq
-                    .images
-                    .iter()
-                    .map(|im| im.thumb.as_ref().map(|t| thumb_abs_path(&seq.folder, t)))
-                    .collect();
+                let reuse_preview = unchanged
+                    && selected == self.selected
+                    && !self.playing
+                    && self.preview.is_some();
+                if !unchanged {
+                    self.project_generation = self.project_generation.wrapping_add(1);
+                    self.thumbs.clear(cx);
+                    self.curves = None;
+                    if let Some(old) = self.preview.take() {
+                        cx.drop_image(old, None);
+                    }
+                }
+                self.selected = selected;
+                self.playing = false;
                 self.seq = Some(seq);
                 self.dirty = false;
-                let tx = self.tx.clone();
-                std::thread::spawn(move || {
-                    let bytes = paths
-                        .into_iter()
-                        .map(|p| p.and_then(|p| std::fs::read(p).ok()))
-                        .collect();
-                    let _ = tx.send(Msg::Thumbs(bytes));
-                });
-                self.request_preview(cx);
+                if !reuse_preview {
+                    self.request_preview(cx);
+                }
             }
             Msg::Imported(Err(e)) => {
                 self.busy = false;
                 self.progress = None;
-                self.toast = Some((format!("载入失败: {e}"), Instant::now()));
+                self.error_toast("载入", &e);
             }
-            Msg::Preview {
-                generation,
-                index,
-                bytes,
-            } => {
-                if generation == self.preview_generation && index == self.selected {
-                    self.preview = Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes)));
+            Msg::Preview(generation, result) => {
+                if generation == self.preview_generation {
+                    match result {
+                        Ok(image) => {
+                            if let Some(old) = self.preview.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                        }
+                        Err(error) => self.error_toast("预览", &error),
+                    }
                 }
             }
-            Msg::Thumbs(bytes) => {
-                self.thumbs = bytes
-                    .into_iter()
-                    .map(|b| b.map(|b| Arc::new(Image::from_bytes(ImageFormat::Jpeg, b))))
-                    .collect();
-            }
+            Msg::Thumbs(generation, images) => self.thumbs.finish(generation, images),
             Msg::Progress { done, total, label } => {
-                self.busy = done < total;
+                self.busy = true;
                 self.progress = Some((done, total, label.clone()));
                 self.status = format!("{label}  {done}/{total}");
             }
@@ -310,7 +487,7 @@ impl TimelapseApp {
                     self.status = format!("渲染完成：{count} 帧");
                     if let Some(seq) = &mut self.seq {
                         seq.workflow.stage = crate::core::model::WorkflowStage::Finished;
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                     self.toast = Some((format!("已输出 {}", output.display()), Instant::now()));
                 }
@@ -318,21 +495,20 @@ impl TimelapseApp {
                     self.render_running = false;
                     self.busy = false;
                     self.progress = None;
-                    self.toast = Some((format!("渲染失败: {e}"), Instant::now()));
+                    self.error_toast("渲染", &e);
                 }
             },
             Msg::RenderFailed(e) => {
                 self.render_running = false;
                 self.busy = false;
                 self.progress = None;
-                self.toast = Some((format!("渲染失败: {e}"), Instant::now()));
+                self.error_toast("渲染", &e);
             }
-            Msg::Toast(t) => self.toast = Some((t, Instant::now())),
             Msg::OutputPath(path) => {
                 if let Some(seq) = &mut self.seq {
                     seq.render.output_path = Some(path);
                 }
-                self.dirty = true;
+                self.mark_dirty();
                 self.toast = Some(("已设置输出路径".into(), Instant::now()));
             }
             Msg::Ffmpeg(ev) => match ev {
@@ -362,7 +538,7 @@ impl TimelapseApp {
                         }
                         Err(e) => {
                             self.status = "FFmpeg 安装失败".into();
-                            self.toast = Some((format!("FFmpeg 安装失败: {e}"), Instant::now()));
+                            self.error_toast("FFmpeg 安装", &e);
                         }
                     }
                 }
@@ -371,7 +547,7 @@ impl TimelapseApp {
                 self.seq = Some(*seq);
                 self.deflicker_result = Some((before, after));
                 self.busy = false;
-                self.dirty = true;
+                self.mark_dirty();
                 self.status = format!("去闪烁完成：闪烁指数 {before:.2} → {after:.2}");
                 self.request_preview(cx);
             }
@@ -382,16 +558,31 @@ impl TimelapseApp {
         if self.busy {
             return;
         }
+        if self.dirty {
+            self.save_now();
+            if self.dirty {
+                return;
+            }
+        }
         self.busy = true;
         self.status = format!("正在分析 {}", folder.display());
         let tx = self.tx.clone();
-        let existing = Sequence::load(&folder).ok().flatten();
         std::thread::spawn(move || {
+            let existing = Sequence::load(&folder)
+                .inspect_err(|e| log::warn!("读取已有项目失败: {e:#}"))
+                .ok()
+                .flatten();
+            let last_report = std::sync::Mutex::new(Instant::now());
             let result = import_folder(
                 &folder,
                 existing,
                 Some(&|done, total, name| {
-                    let _ = tx.send(Msg::Progress {
+                    let mut last = last_report.lock().unwrap();
+                    if last.elapsed() < Duration::from_millis(60) {
+                        return;
+                    }
+                    *last = Instant::now();
+                    let _ = tx.send_blocking(Msg::Progress {
                         done,
                         total,
                         label: name.to_string(),
@@ -399,8 +590,70 @@ impl TimelapseApp {
                 }),
             )
             .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Imported(result));
+            let _ = tx.send_blocking(Msg::Imported(result));
         });
+    }
+
+    fn sequence_changed(&mut self, selected: usize, cx: &mut Context<Self>) {
+        self.selected = selected;
+        self.playing = false;
+        self.before_agent = None;
+        self.deflicker_result = None;
+        self.last_render = None;
+        self.project_generation = self.project_generation.wrapping_add(1);
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.thumbs.clear(cx);
+        if let Some(old) = self.preview.take() {
+            cx.drop_image(old, None);
+        }
+        self.mark_dirty();
+        self.request_preview(cx);
+        cx.notify();
+    }
+
+    fn remove_image(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(seq) = &mut self.seq else { return };
+        let Some(name) = seq.exclude_image(index) else {
+            return;
+        };
+        let selected = if index < self.selected {
+            self.selected - 1
+        } else {
+            self.selected.min(seq.images.len().saturating_sub(1))
+        };
+        self.sequence_changed(selected, cx);
+        self.status = format!("已将 {name} 移出序列，原文件保留");
+        self.toast = Some(("已移出序列，可在左侧恢复".into(), Instant::now()));
+        cx.notify();
+    }
+
+    fn restore_images(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(seq) = &mut self.seq else { return };
+        let selected_name = seq
+            .images
+            .get(self.selected)
+            .map(|image| image.file_name.clone());
+        let restored = seq.restore_excluded();
+        if restored == 0 {
+            self.toast = Some((
+                "没有可恢复的文件，请检查原文件是否存在".into(),
+                Instant::now(),
+            ));
+            cx.notify();
+            return;
+        }
+        let selected = selected_name
+            .and_then(|name| seq.images.iter().position(|image| image.file_name == name))
+            .unwrap_or(0);
+        self.sequence_changed(selected, cx);
+        self.status = format!("已恢复 {restored} 张图像");
+        cx.notify();
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -417,33 +670,28 @@ impl TimelapseApp {
     }
 
     fn request_preview(&mut self, _cx: &mut Context<Self>) {
-        let Some(seq) = self.seq.clone() else {
+        let Some(seq) = &self.seq else { return };
+        let Some(image) = seq.images.get(self.selected) else {
             return;
         };
-        let index = self.selected;
-        if index >= seq.images.len() {
-            return;
-        }
         self.preview_generation = self.preview_generation.wrapping_add(1);
-        let generation = self.preview_generation;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let table = ToneTable::new();
-            match preview_frame(&seq, index, 1400, &table) {
-                Ok(img) => {
-                    if let Some(bytes) = encode_jpeg(&img, 92) {
-                        let _ = tx.send(Msg::Preview {
-                            generation,
-                            index,
-                            bytes,
-                        });
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(Msg::Toast(format!("预览失败: {e:#}")));
-                }
-            }
+        let _ = self.preview_jobs.force_send(images::PreviewJob {
+            project: self.project_generation,
+            thumb: image.thumb_path(&seq.folder),
+            generation: self.preview_generation,
+            path: image.path(&seq.folder),
+            adj: if self.original_view {
+                Default::default()
+            } else {
+                image.adj.clone()
+            },
         });
+    }
+
+    fn mark_dirty(&mut self) {
+        self.previous_keys = None;
+        self.dirty = true;
+        self.curves = None;
     }
 
     fn save_now(&mut self) {
@@ -454,34 +702,222 @@ impl TimelapseApp {
                 self.last_save = Instant::now();
             }
             Err(e) => {
-                self.toast = Some((format!("保存失败: {e:#}"), Instant::now()));
+                self.last_save = Instant::now();
+                self.error_toast("保存", &format!("{e:#}"));
             }
         }
     }
 
     fn set_adjustment(&mut self, col: AdjustColumn, value: f32, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let auto_key = self.auto_keyframe;
         let Some(seq) = &mut self.seq else { return };
         let Some(im) = seq.images.get_mut(self.selected) else {
             return;
         };
         col.set(&mut im.adj, value);
+        self.original_view = false;
         if auto_key {
             im.keyframe = true;
         }
-        self.dirty = true;
+        self.mark_dirty();
         self.request_preview(cx);
         cx.notify();
     }
 
+    pub fn focus_workspace(&self, window: &mut Window) {
+        self.workspace_focus.focus(window);
+    }
+
+    fn handle_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.is_some()
+            || self.prompt_focus.is_focused(window)
+            || self.search_focus.is_focused(window)
+            || self.key_count_focus.is_focused(window)
+            || event.is_held
+        {
+            return;
+        }
+        let Some(action) = self.shortcuts.action(&event.keystroke).map(str::to_owned) else {
+            return;
+        };
+        cx.stop_propagation();
+        match action.as_str() {
+            "open" => self.handle(Msg::PickFolder, cx),
+            "save" => {
+                self.save_now();
+                cx.notify();
+            }
+            "previous" => {
+                if self.selected > 0 {
+                    self.select(self.selected - 1, cx);
+                }
+            }
+            "next" => {
+                if self
+                    .seq
+                    .as_ref()
+                    .is_some_and(|s| self.selected + 1 < s.images.len())
+                {
+                    self.select(self.selected + 1, cx);
+                }
+            }
+            "first" => {
+                if self.seq.as_ref().is_some_and(|s| !s.images.is_empty()) {
+                    self.select(0, cx);
+                }
+            }
+            "last" => {
+                if let Some(index) = self
+                    .seq
+                    .as_ref()
+                    .and_then(|s| s.images.len().checked_sub(1))
+                {
+                    self.select(index, cx);
+                }
+            }
+            "play" => {
+                if self.seq.as_ref().is_some_and(|s| !s.images.is_empty()) {
+                    self.playing = !self.playing;
+                    if self.playing {
+                        let _ = self.tx.try_send(Msg::Wake);
+                    } else {
+                        self.request_preview(cx);
+                    }
+                    self.last_play = Instant::now();
+                    cx.notify();
+                }
+            }
+            "original" => {
+                if self.seq.is_some() {
+                    self.playing = false;
+                    self.original_view = !self.original_view;
+                    self.request_preview(cx);
+                    cx.notify();
+                }
+            }
+            "keyframe" => self.toggle_keyframe(cx),
+            "prev_key" => {
+                if let Some(index) = self
+                    .seq
+                    .as_ref()
+                    .and_then(|s| s.prev_keyframe(self.selected))
+                {
+                    self.select(index, cx);
+                }
+            }
+            "next_key" => {
+                if let Some(index) = self
+                    .seq
+                    .as_ref()
+                    .and_then(|s| s.next_keyframe(self.selected))
+                {
+                    self.select(index, cx);
+                }
+            }
+            "copy" => self.copy_adjustments(cx),
+            "paste" => self.paste_adjustments(cx),
+            "reset" => self.reset_adjustments(cx),
+            "transition" => self.auto_transition(cx),
+            "deflicker" => self.apply_deflicker(cx),
+            "render" => self.start_render(window, cx),
+            "adjust_tab" => {
+                self.tab = Tab::Adjust;
+                cx.notify();
+            }
+            "tools_tab" => {
+                self.tab = Tab::Tools;
+                cx.notify();
+            }
+            "render_tab" => {
+                self.tab = Tab::Render;
+                cx.notify();
+            }
+            "overview" => self.open_settings(settings::Page::Shortcuts, window, cx),
+            _ => {}
+        }
+    }
+
+    fn copy_adjustments(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if let Some(image) = self
+            .seq
+            .as_ref()
+            .and_then(|seq| seq.images.get(self.selected))
+        {
+            self.copied_adjustments = Some(image.adj.clone());
+            self.status = "已复制当前帧的调色参数".into();
+            cx.notify();
+        }
+    }
+
+    fn paste_adjustments(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(mut adjustments) = self.copied_adjustments.clone() else {
+            self.toast = Some(("请先复制一帧的调色参数".into(), Instant::now()));
+            cx.notify();
+            return;
+        };
+        let Some(image) = self
+            .seq
+            .as_mut()
+            .and_then(|seq| seq.images.get_mut(self.selected))
+        else {
+            return;
+        };
+        adjustments.deflicker = image.adj.deflicker;
+        image.adj = adjustments;
+        if self.auto_keyframe {
+            image.keyframe = true;
+        }
+        self.original_view = false;
+        self.mark_dirty();
+        self.request_preview(cx);
+        self.status = "已粘贴调色参数，保留当前帧去闪烁修正".into();
+        cx.notify();
+    }
+
+    fn reset_adjustments(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(image) = self
+            .seq
+            .as_mut()
+            .and_then(|seq| seq.images.get_mut(self.selected))
+        else {
+            return;
+        };
+        image.adj = Default::default();
+        self.original_view = false;
+        self.mark_dirty();
+        self.request_preview(cx);
+        self.status = "已重置当前帧调整".into();
+        cx.notify();
+    }
+
     fn toggle_keyframe(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(seq) = &mut self.seq else { return };
         let Some(im) = seq.images.get_mut(self.selected) else {
             return;
         };
         im.keyframe = !im.keyframe;
         let on = im.keyframe;
-        self.dirty = true;
+        self.mark_dirty();
         self.status = if on {
             "已标记关键帧".into()
         } else {
@@ -491,6 +927,9 @@ impl TimelapseApp {
     }
 
     fn mark_end_keyframes(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(seq) = &mut self.seq else { return };
         let n = seq.images.len();
         if n == 0 {
@@ -498,15 +937,21 @@ impl TimelapseApp {
         }
         seq.images[0].keyframe = true;
         seq.images[n - 1].keyframe = true;
-        self.dirty = true;
+        self.mark_dirty();
         self.status = "已标记首尾关键帧".into();
         cx.notify();
     }
 
     fn apply_hg(&mut self, optimize: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(mut seq) = self.seq.clone() else {
             return;
         };
+        if seq.images.is_empty() {
+            return;
+        }
         let (ev, wb, luma) = inputs(&seq);
         let base = HGOptions {
             offset: seq.settings.hg_offset,
@@ -533,7 +978,7 @@ impl TimelapseApp {
         seq.settings.hg_stretch = opts.stretch;
         seq.settings.hg_rotate = opts.rotate;
         self.seq = Some(seq);
-        self.dirty = true;
+        self.mark_dirty();
         self.request_preview(cx);
         cx.notify();
     }
@@ -543,6 +988,9 @@ impl TimelapseApp {
             return;
         }
         let Some(seq) = self.seq.clone() else { return };
+        if seq.images.is_empty() {
+            return;
+        }
         self.busy = true;
         self.status = "正在渲染视觉预览并分析闪烁…".into();
         let tx = self.tx.clone();
@@ -559,7 +1007,7 @@ impl TimelapseApp {
             }
             seq.workflow.visual_deflicker = true;
             seq.workflow.deflicker_passes = seq.settings.deflicker_passes;
-            let _ = tx.send(Msg::DeflickerDone {
+            let _ = tx.send_blocking(Msg::DeflickerDone {
                 seq: Box::new(seq),
                 before,
                 after,
@@ -569,19 +1017,25 @@ impl TimelapseApp {
     }
 
     fn clear_deflicker(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(seq) = &mut self.seq else { return };
         for im in &mut seq.images {
             im.adj.deflicker = 0.0;
         }
         seq.workflow.visual_deflicker = false;
         self.deflicker_result = None;
-        self.dirty = true;
+        self.mark_dirty();
         self.request_preview(cx);
         self.status = "已清除去闪烁修正".into();
         cx.notify();
     }
 
     fn auto_transition(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(seq) = &mut self.seq else { return };
         let keys: Vec<bool> = seq.images.iter().map(|i| i.keyframe).collect();
         if keys.iter().filter(|k| **k).count() < 2 {
@@ -592,7 +1046,7 @@ impl TimelapseApp {
         let mode = seq.settings.transition_mode;
         interpolate_adjustments(&mut seq.images, &keys, mode);
         seq.workflow.auto_transition = true;
-        self.dirty = true;
+        self.mark_dirty();
         self.request_preview(cx);
         self.status = format!(
             "自动过渡完成（{}）",
@@ -606,25 +1060,29 @@ impl TimelapseApp {
     }
 
     fn export_xmp(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(seq) = self.seq.clone() else { return };
         match xmp::export_all(&seq) {
             Ok(n) => {
                 self.status = format!("已写入 {n} 个 XMP 边车文件");
                 self.toast = Some((format!("导出了 {n} 个 XMP"), Instant::now()));
             }
-            Err(e) => self.toast = Some((format!("XMP 导出失败: {e:#}"), Instant::now())),
+            Err(e) => self.error_toast("XMP 导出", &format!("{e:#}")),
         }
         cx.notify();
     }
 
-    fn start_render(&mut self, cx: &mut Context<Self>) {
-        if self.render_running {
+    fn start_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
             return;
         }
         if ffmpeg::find_ffmpeg().is_none() {
-            self.tab = Tab::Settings;
+            log::warn!("尚未安装 FFmpeg，无法渲染");
+            self.open_settings(settings::Page::Video, window, cx);
             self.toast = Some((
-                "尚未安装 FFmpeg，请先在设置页安装或导入".into(),
+                "尚未安装 FFmpeg，请等待自动安装或在设置页手动安装".into(),
                 Instant::now(),
             ));
             cx.notify();
@@ -632,6 +1090,11 @@ impl TimelapseApp {
         }
         self.save_now();
         let Some(seq) = self.seq.clone() else { return };
+        if seq.images.is_empty() {
+            self.toast = Some(("序列中没有图片".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
         let settings = seq.render.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
@@ -643,12 +1106,12 @@ impl TimelapseApp {
         let forward_tx = tx.clone();
         std::thread::spawn(move || {
             for ev in rrx {
-                let _ = forward_tx.send(Msg::Render(ev));
+                let _ = forward_tx.send_blocking(Msg::Render(ev));
             }
         });
         std::thread::spawn(move || {
             if let Err(e) = render_sequence(&seq, &settings, cancel, rtx) {
-                let _ = tx.send(Msg::RenderFailed(format!("{e:#}")));
+                let _ = tx.send_blocking(Msg::RenderFailed(format!("{e:#}")));
             }
         });
         cx.notify();
@@ -676,7 +1139,7 @@ impl TimelapseApp {
                         .map(|s| s.to_owned())
                         .unwrap_or_default();
                     let path = dir.join(name);
-                    let _ = tx.send(Msg::OutputPath(path));
+                    let _ = tx.send_blocking(Msg::OutputPath(path));
                 }
             }
         });
@@ -692,26 +1155,15 @@ impl TimelapseApp {
     }
 }
 
-fn encode_jpeg(img: &RgbaImage, quality: u8) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    {
-        let mut cursor = Cursor::new(&mut bytes);
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality);
-        if enc
-            .encode_image(&DynamicImage::ImageRgba8(img.clone()))
-            .is_err()
-        {
-            return None;
-        }
-    }
-    Some(bytes)
-}
-
 fn label(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
     div()
         .text_size(px(size))
         .text_color(rgb(color))
         .child(s.into())
+}
+
+fn ease_out(ms: u64) -> Animation {
+    Animation::new(Duration::from_millis(ms)).with_easing(|t| 1.0 - (1.0 - t).powi(2))
 }
 
 fn button(id: &'static str, text: &'static str, primary: bool) -> Stateful<Div> {
@@ -729,6 +1181,7 @@ fn button(id: &'static str, text: &'static str, primary: bool) -> Stateful<Div> 
         .text_color(rgb(if primary { 0x08111c } else { TEXT }))
         .border_1()
         .border_color(rgb(if primary { ACCENT } else { BORDER }))
+        .active(|s| s.opacity(0.74))
         .hover(|s| {
             if primary {
                 s.opacity(0.9)
@@ -860,29 +1313,9 @@ impl TimelapseApp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(
-                div()
-                    .size(px(32.0))
-                    .rounded_md()
-                    .bg(rgb(ACCENT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(0x07101a))
-                    .font_weight(FontWeight::BOLD)
-                    .child("TL"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(label("延时摄影助手", 15.0, TEXT).font_weight(FontWeight::SEMIBOLD))
-                    .child(label("Rust · GPUI · 独立后期流程", 10.5, MUTED)),
-            )
-            .child(div().w(px(12.0)))
-            .child(
                 button("open-folder", "打开文件夹", true).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
-                        this.tx.send(Msg::PickFolder).ok();
+                        this.handle(Msg::PickFolder, cx);
                         cx.notify();
                     },
                 )),
@@ -923,37 +1356,14 @@ impl TimelapseApp {
                     ))
             })
             .child({
-                let (text, color) = if self.ffmpeg_busy {
-                    ("FFmpeg 安装中…".to_string(), AMBER)
-                } else if let Some(v) = &self.ffmpeg_status.version {
-                    (format!("FFmpeg {v}"), GREEN)
-                } else if self.ffmpeg_status.source == "system" {
-                    ("FFmpeg 系统".to_string(), GREEN)
-                } else {
-                    ("安装 FFmpeg".to_string(), RED)
-                };
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .id("ffmpeg-status")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG3)))
-                            .child(label(text, 11.0, color))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.tab = Tab::Settings;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
                         button("render-top", "渲染视频", false).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.start_render(cx);
+                            |this, _: &ClickEvent, window, cx| {
+                                this.start_render(window, cx);
                             },
                         )),
                     )
@@ -967,31 +1377,26 @@ impl TimelapseApp {
                             .justify_center()
                             .rounded_md()
                             .cursor_pointer()
-                            .bg(rgb(if self.tab == Tab::Settings {
+                            .bg(rgb(if self.settings.is_some() {
                                 0x1b2c44
                             } else {
                                 BG3
                             }))
-                            .text_color(rgb(if self.tab == Tab::Settings {
+                            .text_color(rgb(if self.settings.is_some() {
                                 ACCENT
                             } else {
                                 TEXT
                             }))
                             .border_1()
-                            .border_color(rgb(if self.tab == Tab::Settings {
+                            .border_color(rgb(if self.settings.is_some() {
                                 0x35577f
                             } else {
                                 BORDER
                             }))
                             .hover(|s| s.bg(rgb(0x2b333e)))
                             .child("设置")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.tab = if this.tab == Tab::Settings {
-                                    Tab::Adjust
-                                } else {
-                                    Tab::Settings
-                                };
-                                cx.notify();
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_settings(settings::Page::Api, window, cx);
                             })),
                     )
             })
@@ -1022,10 +1427,10 @@ impl TimelapseApp {
             let (etx, erx) = unbounded();
             let worker = std::thread::spawn(move || task(etx));
             for ev in erx {
-                let _ = tx.send(Msg::Ffmpeg(ev));
+                let _ = tx.send_blocking(Msg::Ffmpeg(ev));
             }
             if worker.join().is_err() {
-                let _ = tx.send(Msg::Ffmpeg(InstallEvent::Finished(Err(
+                let _ = tx.send_blocking(Msg::Ffmpeg(InstallEvent::Finished(Err(
                     "安装线程异常".into()
                 ))));
             }
@@ -1033,7 +1438,7 @@ impl TimelapseApp {
         cx.notify();
     }
 
-    fn settings_tab(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn video_settings(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let status = &self.ffmpeg_status;
         let source = match status.source.as_str() {
             "managed" => "内置组件",
@@ -1109,7 +1514,7 @@ impl TimelapseApp {
                             .child(if is_selected { "使用中" } else { "使用" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if let Err(e) = ffmpeg::select(Some(&use_version)) {
-                                    this.toast = Some((format!("切换失败: {e:#}"), Instant::now()));
+                                    this.error_toast("切换", &format!("{e:#}"));
                                 }
                                 this.refresh_ffmpeg();
                                 cx.notify();
@@ -1128,7 +1533,7 @@ impl TimelapseApp {
                             .child("卸载")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if let Err(e) = ffmpeg::uninstall(&del_version) {
-                                    this.toast = Some((format!("卸载失败: {e:#}"), Instant::now()));
+                                    this.error_toast("卸载", &format!("{e:#}"));
                                 }
                                 this.refresh_ffmpeg();
                                 cx.notify();
@@ -1137,334 +1542,334 @@ impl TimelapseApp {
             );
         }
 
-        vec![
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(label("组件设置", 14.0, TEXT).font_weight(FontWeight::SEMIBOLD))
-                        .child(label("FFmpeg 安装与版本管理", 10.0, MUTED)),
-                )
-                .child(
-                    button("settings-back", "返回调整", false).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.tab = Tab::Adjust;
-                            cx.notify();
+        let install = |id, title, url: &'static str| {
+            settings_button(id, title, false)
+                .flex_1()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.spawn_install(
+                        move |tx| {
+                            let result = ffmpeg::download_and_install(url, tx.clone())
+                                .map(|version| version.version)
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(InstallEvent::Finished(result));
                         },
-                    )),
-                )
-                .into_any_element(),
+                        cx,
+                    );
+                }))
+        };
+        let sources = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(install("ff-mirror", "镜像安装", ffmpeg::MIRROR_URL))
+                    .child(install("ff-download", "下载最新版", ffmpeg::LATEST_URL)),
+            )
+            .child(
+                div().flex().gap_2().child(
+                    settings_button("ff-zip", "从压缩包安装", false)
+                        .flex_1()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.spawn_install(
+                                |tx| {
+                                    let picked = rfd::FileDialog::new()
+                                        .set_title("选择 FFmpeg 压缩包")
+                                        .add_filter("压缩包", &["zip", "tgz", "gz"])
+                                        .pick_file();
+                                    let result = match picked {
+                                        Some(path) => ffmpeg::install_from_archive(
+                                            &path,
+                                            "zip",
+                                            Some(tx.clone()),
+                                        )
+                                        .map(|v| v.version)
+                                        .map_err(|e| format!("{e:#}")),
+                                        None => Err("已取消".into()),
+                                    };
+                                    let _ = tx.send(InstallEvent::Finished(result));
+                                },
+                                cx,
+                            );
+                        })),
+                ),
+            );
+        let mut content = children![
+            label("视频组件", 16., TEXT).font_weight(FontWeight::SEMIBOLD),
             section_card(
-                "视频组件 · FFmpeg",
+                "当前 FFmpeg",
                 children![
-                    info_row("当前版本", version),
+                    info_row("版本", version),
                     info_row("来源", source),
                     info_row("可执行文件", path),
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .when_some(progress, |el, p| el.child(div().pb_1().child(p)))
-                        .when(!self.ffmpeg_busy, |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        settings_button("ff-mirror", "快速安装（镜像）", true)
-                                            .w_full()
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.spawn_install(
-                                                        |tx| {
-                                                            let r = ffmpeg::download_and_install(
-                                                                ffmpeg::MIRROR_URL,
-                                                                tx.clone(),
-                                                            )
-                                                            .map(|v| v.version)
-                                                            .map_err(|e| format!("{e:#}"));
-                                                            let _ =
-                                                                tx.send(InstallEvent::Finished(r));
-                                                        },
-                                                        cx,
-                                                    );
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .gap_2()
-                                            .child(
-                                                settings_button("ff-download", "下载最新版", false)
-                                                    .flex_1()
-                                                    .on_click(cx.listener(
-                                                        |this, _: &ClickEvent, _, cx| {
-                                                            this.spawn_install(
-                                                                |tx| {
-                                                                    let r = ffmpeg::download_and_install(
-                                                                        ffmpeg::LATEST_URL,
-                                                                        tx.clone(),
-                                                                    )
-                                                                    .map(|v| v.version)
-                                                                    .map_err(|e| format!("{e:#}"));
-                                                                    let _ = tx.send(
-                                                                        InstallEvent::Finished(r),
-                                                                    );
-                                                                },
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                settings_button("ff-zip", "从压缩包安装", false)
-                                                    .flex_1()
-                                                    .on_click(cx.listener(
-                                                        |this, _: &ClickEvent, _, cx| {
-                                                            this.spawn_install(
-                                                                |tx| {
-                                                                    let picked = rfd::FileDialog::new()
-                                                                        .set_title("选择 FFmpeg 压缩包")
-                                                                        .add_filter(
-                                                                            "压缩包",
-                                                                            &["zip", "tgz", "gz"],
-                                                                        )
-                                                                        .pick_file();
-                                                                    let r = match picked {
-                                                                        Some(path) => ffmpeg::install_from_archive(
-                                                                            &path,
-                                                                            "zip",
-                                                                            Some(tx.clone()),
-                                                                        )
-                                                                        .map(|v| v.version)
-                                                                        .map_err(|e| format!("{e:#}")),
-                                                                        None => Err("已取消".into()),
-                                                                    };
-                                                                    let _ = tx.send(
-                                                                        InstallEvent::Finished(r),
-                                                                    );
-                                                                },
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .gap_2()
-                                            .child(
-                                                settings_button("ff-import", "导入系统 FFmpeg", false)
-                                                    .flex_1()
-                                                    .on_click(cx.listener(
-                                                        |this, _: &ClickEvent, _, cx| {
-                                                            this.spawn_install(
-                                                                |tx| {
-                                                                    let r = ffmpeg::import_system()
-                                                                        .map(|v| v.version)
-                                                                        .map_err(|e| format!("{e:#}"));
-                                                                    let _ = tx.send(
-                                                                        InstallEvent::Finished(r),
-                                                                    );
-                                                                },
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                settings_button("ff-open", "打开组件目录", false)
-                                                    .flex_1()
-                                                    .on_click(cx.listener(
-                                                        |this, _: &ClickEvent, _, _| {
-                                                            let _ = std::process::Command::new(
-                                                                "explorer",
-                                                            )
-                                                            .arg(ffmpeg::components_root())
-                                                            .spawn();
-                                                            this.status = "已打开组件目录".into();
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                        }),
-                ],
-            )
-            .into_any_element(),
-            section_card("已安装版本", children![versions]).into_any_element(),
-            section_card(
-                "使用系统 FFmpeg",
-                children![
-                    label(
-                        "清除内置版本选择，渲染时回退到 PATH 中的 ffmpeg。",
-                        10.0,
-                        MUTED
-                    ),
-                    settings_button("ff-system", "使用系统 FFmpeg", false).w_full().on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            if let Err(e) = ffmpeg::select(None) {
-                                this.toast = Some((format!("切换失败: {e:#}"), Instant::now()));
-                            }
-                            this.refresh_ffmpeg();
-                            cx.notify();
-                        },
-                    )),
-                ],
-            )
-            .into_any_element(),
-            section_card(
-                "组件路径",
-                children![
-                    info_row("组件根目录", short_path(&ffmpeg::components_root(), 30)),
-                    info_row("FFmpeg 目录", short_path(&ffmpeg::ffmpeg_root(), 30)),
-                    label(
-                        "首次运行会自动导入系统 FFmpeg；若未找到则从镜像快速安装，也可手动下载最新版或从压缩包导入。",
-                        10.0,
-                        MUTED
-                    ),
-                ],
-            )
-            .into_any_element(),
-        ]
+                    div().flex().gap_2().child(
+                        settings_button("ff-open", "打开组件目录", false)
+                            .flex_1()
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, _| {
+                                let _ = std::process::Command::new("explorer")
+                                    .arg(ffmpeg::components_root())
+                                    .spawn();
+                            }))
+                    )
+                ]
+            ),
+            section_card("已安装版本", children![versions]),
+        ];
+        if let Some(progress) = progress {
+            content.push(progress.into_any_element());
+        } else if !self.ffmpeg_busy {
+            content.push(section_card("安装", children![sources]).into_any_element());
+        }
+        content
     }
 
     fn left_panel(&self, cx: &mut Context<Self>) -> Div {
-        let (n, name, folder) = match &self.seq {
-            Some(s) => (
-                s.images.len(),
-                s.name.clone(),
-                s.folder.display().to_string(),
+        let (name, folder, count, excluded) = match &self.seq {
+            Some(seq) => (
+                seq.name.clone(),
+                seq.folder.display().to_string(),
+                seq.images.len(),
+                seq.excluded_images.len(),
             ),
-            None => (0, "未载入序列".to_string(), String::new()),
+            None => ("未载入序列".into(), String::new(), 0, 0),
         };
+        let query = self.image_search.trim().to_lowercase();
+        let filtered: Vec<usize> = self
+            .seq
+            .as_ref()
+            .map(|seq| {
+                seq.images
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, image)| {
+                        query.is_empty() || image.file_name.to_lowercase().contains(&query)
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let matched = filtered.len();
         let entity = cx.entity();
-        let list = if n > 0 {
-            let this_preview = self.preview_generation;
-            let _ = this_preview;
+        let list = if matched > 0 {
             uniform_list(
                 "image-list",
-                n,
+                matched,
                 cx.processor(
                     move |this: &mut TimelapseApp,
                           range: std::ops::Range<usize>,
-                          _window: &mut Window,
-                          _cx: &mut Context<TimelapseApp>| {
+                          window: &mut Window,
+                          cx: &mut Context<TimelapseApp>| {
                         let mut rows = Vec::with_capacity(range.len());
-                        let entity = entity.clone();
                         if let Some(seq) = &this.seq {
-                            for ix in range {
+                            this.thumbs.load_visible(
+                                seq,
+                                range.clone(),
+                                &filtered,
+                                this.selected,
+                                this.playing,
+                                window,
+                                cx,
+                                &this.tx,
+                            );
+                            for position in range {
+                                let Some(&ix) = filtered.get(position) else {
+                                    continue;
+                                };
                                 let im = &seq.images[ix];
                                 let selected = ix == this.selected;
-                                let thumb = this.thumbs.get(ix).and_then(|t| t.clone());
-                                let mut row = div()
-                                    .id(("row", ix))
-                                    .h(px(58.0))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_2()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgb(if selected { 0x203247 } else { BG1 }))
-                                    .hover(|s| s.bg(rgb(if selected { 0x203247 } else { BG2 })))
-                                    .child(
-                                        div()
-                                            .w(px(58.0))
-                                            .h(px(42.0))
-                                            .rounded_sm()
-                                            .bg(rgb(0x090b0e))
-                                            .overflow_hidden()
-                                            .when_some(thumb, |el, image| {
-                                                el.child(
-                                                    img(ImageSource::Image(image))
-                                                        .w_full()
-                                                        .h_full()
-                                                        .object_fit(ObjectFit::Cover),
+                                let thumb = this.thumbs.get(ix);
+                                let select_entity = entity.clone();
+                                let remove_entity = entity.clone();
+                                rows.push(
+                                    div()
+                                        .id(("image-row", ix))
+                                        .h(px(86.))
+                                        .px_2()
+                                        .py_1()
+                                        .flex_none()
+                                        .child(
+                                            div()
+                                                .id(("image-card", ix))
+                                                .h_full()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .p_1()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(rgb(if selected {
+                                                    0x416a94
+                                                } else {
+                                                    BORDER
+                                                }))
+                                                .bg(rgb(if selected { 0x1d3043 } else { BG2 }))
+                                                .hover(|s| {
+                                                    s.bg(rgb(if selected { 0x203a54 } else { BG3 }))
+                                                })
+                                                .cursor_pointer()
+                                                .child(
+                                                    div()
+                                                        .w(px(88.))
+                                                        .h(px(64.))
+                                                        .flex_none()
+                                                        .rounded_sm()
+                                                        .overflow_hidden()
+                                                        .bg(rgb(0x090b0e))
+                                                        .when_some(thumb, |el, image| {
+                                                            el.child(
+                                                                img(ImageSource::Render(image))
+                                                                    .w_full()
+                                                                    .h_full()
+                                                                    .object_fit(ObjectFit::Cover),
+                                                            )
+                                                        }),
                                                 )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(label(
-                                                        im.file_name.clone(),
-                                                        11.0,
-                                                        if selected { TEXT } else { 0xc6ccd4 },
-                                                    ))
-                                                    .when(im.keyframe, |el| {
-                                                        el.child(label("◆", 10.0, AMBER))
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(label(
-                                                        format!("{:+.2} EV", im.adj.total_ev()),
-                                                        10.0,
-                                                        MUTED,
-                                                    ))
-                                                    .child(label(
-                                                        format!("L {:.2}", im.luma),
-                                                        10.0,
-                                                        MUTED,
-                                                    )),
-                                            ),
-                                    );
-                                if im.error.is_some() {
-                                    row = row.child(label("!", 11.0, RED));
-                                }
-                                let entity2 = entity.clone();
-                                row = row.on_click(move |_, _, cx| {
-                                    entity2.update(cx, |this: &mut TimelapseApp, cx| {
-                                        this.select(ix, cx)
-                                    });
-                                });
-                                rows.push(row);
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .h_full()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .justify_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div().w_full().overflow_hidden().child(
+                                                                label(
+                                                                    im.file_name.clone(),
+                                                                    11.5,
+                                                                    TEXT,
+                                                                )
+                                                                .truncate(),
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(label(
+                                                                    format!("#{:04}", ix + 1),
+                                                                    10.,
+                                                                    if selected {
+                                                                        ACCENT
+                                                                    } else {
+                                                                        MUTED
+                                                                    },
+                                                                ))
+                                                                .when(im.keyframe, |el| {
+                                                                    el.child(label(
+                                                                        "◆ 关键帧",
+                                                                        10.,
+                                                                        AMBER,
+                                                                    ))
+                                                                })
+                                                                .when(im.error.is_some(), |el| {
+                                                                    el.child(label(
+                                                                        "预览异常",
+                                                                        10.,
+                                                                        RED,
+                                                                    ))
+                                                                }),
+                                                        )
+                                                        .child(label(
+                                                            format!(
+                                                                "{:+.2} EV  ·  L {:.2}",
+                                                                im.adj.total_ev(),
+                                                                im.luma
+                                                            ),
+                                                            10.,
+                                                            MUTED,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("remove-image", ix))
+                                                        .size(px(26.))
+                                                        .flex_none()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded_md()
+                                                        .text_color(rgb(MUTED))
+                                                        .hover(|style| {
+                                                            style
+                                                                .bg(rgb(0x483034))
+                                                                .text_color(rgb(RED))
+                                                        })
+                                                        .child("×")
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            remove_entity.update(
+                                                                cx,
+                                                                |this: &mut TimelapseApp, cx| {
+                                                                    this.remove_image(ix, cx)
+                                                                },
+                                                            );
+                                                        }),
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    select_entity.update(
+                                                        cx,
+                                                        |this: &mut TimelapseApp, cx| {
+                                                            this.select(ix, cx)
+                                                        },
+                                                    );
+                                                }),
+                                        ),
+                                );
                             }
                         }
                         rows
                     },
                 ),
             )
-            .h_full()
+            .size_full()
             .into_any_element()
         } else {
             div()
-                .flex_1()
+                .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .child(label("尚未载入图像", 12.0, MUTED))
+                .gap_2()
+                .child(label(
+                    if count == 0 {
+                        "尚未载入图像"
+                    } else {
+                        "没有匹配的图片"
+                    },
+                    12.,
+                    MUTED,
+                ))
+                .child(label(
+                    if count == 0 && excluded > 0 {
+                        "可使用上方按钮恢复移出的图片"
+                    } else if count > 0 {
+                        "试试其他文件名"
+                    } else {
+                        "打开文件夹开始编辑"
+                    },
+                    10.5,
+                    0x6d7783,
+                ))
                 .into_any_element()
         };
-
+        let search_entity = cx.entity();
+        let focus = self.search_focus.clone();
+        let search_active = self.search_focus.clone();
+        let text = if self.image_search.is_empty() {
+            "搜索图片文件名".to_string()
+        } else {
+            self.image_search.clone()
+        };
+        let empty = self.image_search.is_empty();
         div()
-            .w(px(276.0))
+            .w(px(304.))
             .flex_none()
             .h_full()
             .flex()
@@ -1474,31 +1879,164 @@ impl TimelapseApp {
             .border_color(rgb(BORDER))
             .child(
                 div()
+                    .flex_none()
                     .p_3()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .border_b_1()
                     .border_color(rgb(BORDER))
-                    .child(label(name, 13.0, TEXT).font_weight(FontWeight::SEMIBOLD))
-                    .child(label(format!("{n} 张 · 序列"), 10.5, MUTED))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(label("图片序列", 13., TEXT).font_weight(FontWeight::SEMIBOLD))
+                            .child(div().px_2().py_0p5().rounded_sm().bg(rgb(BG3)).child(label(
+                                format!("{count} 张"),
+                                10.,
+                                MUTED,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(label(name, 12., TEXT).truncate()),
+                    )
                     .when(!folder.is_empty(), |el| {
-                        el.child(label(folder, 9.5, 0x6d7783).truncate())
-                    }),
+                        el.child(
+                            div()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(label(folder, 9.5, 0x6d7783).truncate()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("image-search")
+                            .relative()
+                            .h(px(34.))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .rounded_md()
+                            .bg(rgb(BG0))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .cursor_text()
+                            .track_focus(&self.search_focus)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                    this.search_focus.focus(window);
+                                    let end = this.image_search.len();
+                                    this.search_selection = end..end;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                this.search_key_down(event, window, cx)
+                            }))
+                            .child(label("⌕", 17., MUTED))
+                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                                label(text, 11.5, if empty { MUTED } else { TEXT }).truncate(),
+                            ))
+                            .when(!empty, |el| {
+                                el.child(
+                                    div()
+                                        .id("clear-image-search")
+                                        .size(px(24.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_color(rgb(MUTED))
+                                        .child("×")
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.image_search.clear();
+                                                this.search_selection = 0..0;
+                                                this.search_marked = None;
+                                                this.search_focus.focus(window);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                            })
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, cx| {
+                                        if search_active.is_focused(window) {
+                                            window.handle_input(
+                                                &focus,
+                                                ElementInputHandler::new(
+                                                    bounds,
+                                                    search_entity.clone(),
+                                                ),
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .size_full(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(label(
+                                if query.is_empty() {
+                                    "全部图片".into()
+                                } else {
+                                    format!("搜索结果 {matched} / {count}")
+                                },
+                                10.5,
+                                MUTED,
+                            ))
+                            .when(excluded > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("restore-images")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(BG3)))
+                                        .child(label(
+                                            format!("恢复移出 ({excluded})"),
+                                            10.5,
+                                            ACCENT,
+                                        ))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.restore_images(cx)
+                                        })),
+                                )
+                            }),
+                    ),
             )
-            .child(list)
+            .child(div().flex_1().min_h(px(0.)).pt_1().child(list))
     }
 
-    fn center_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn center_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let seq = self.seq.as_ref();
         let selected = self.selected;
         let current: Option<&ImageEntry> = seq.and_then(|s| s.images.get(selected));
         let preview_el = if self.playing {
             self.thumbs
                 .get(self.selected)
-                .and_then(|t| t.clone())
                 .map(|image| {
-                    img(ImageSource::Image(image))
+                    img(ImageSource::Render(image))
                         .w_full()
                         .h_full()
                         .object_fit(ObjectFit::Contain)
@@ -1506,7 +2044,7 @@ impl TimelapseApp {
                 })
                 .unwrap_or_else(|| placeholder_preview().into_any_element())
         } else if let Some(p) = &self.preview {
-            img(ImageSource::Image(p.clone()))
+            img(ImageSource::Render(p.clone()))
                 .w_full()
                 .h_full()
                 .object_fit(ObjectFit::Contain)
@@ -1546,7 +2084,8 @@ impl TimelapseApp {
                             .py_0p5()
                             .rounded_sm()
                             .bg(alpha(0x33280f, 0.9))
-                            .child(label("关键帧", 10.0, AMBER)),
+                            .child(label("关键帧", 10.0, AMBER))
+                            .with_animation("keyframe-tag", ease_out(140), |el, t| el.opacity(t)),
                     )
                 })
         });
@@ -1570,6 +2109,9 @@ impl TimelapseApp {
                 button("play", if self.playing { "暂停" } else { "播放" }, true).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.playing = !this.playing;
+                        if this.playing {
+                            let _ = this.tx.try_send(Msg::Wake);
+                        }
                         this.last_play = Instant::now();
                         if !this.playing {
                             this.request_preview(cx);
@@ -1589,6 +2131,23 @@ impl TimelapseApp {
                 },
             )))
             .child(div().flex_1())
+            .child(
+                button(
+                    "original-view",
+                    if self.original_view {
+                        "查看调色"
+                    } else {
+                        "查看原图"
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.playing = false;
+                    this.original_view = !this.original_view;
+                    this.request_preview(cx);
+                    cx.notify();
+                })),
+            )
             .child(
                 button("keyframe", "标记关键帧", false)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_keyframe(cx))),
@@ -1620,7 +2179,10 @@ impl TimelapseApp {
             });
 
         let graph = if let Some(seq) = seq {
-            crate::ui::graph::graph_view(seq, selected)
+            let curves = self
+                .curves
+                .get_or_insert_with(|| Arc::new(crate::ui::graph::Curves::new(seq)));
+            crate::ui::graph::graph_view(curves.clone(), selected)
         } else {
             div()
                 .h_full()
@@ -1689,6 +2251,47 @@ impl TimelapseApp {
                     )
                     .child(graph),
             )
+            .when(current.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .bg(rgb(BG1))
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .child(label("快捷操作", 11.0, MUTED))
+                        .child(button("quick-copy", "复制调整", false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.copy_adjustments(cx)),
+                        ))
+                        .child(button("quick-paste", "粘贴调整", false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.paste_adjustments(cx)),
+                        ))
+                        .child(button("quick-reset", "重置当前帧", false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.reset_adjustments(cx)),
+                        ))
+                        .child(
+                            button("quick-keys", "自动关键帧", false).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.tab = Tab::Tools;
+                                    this.panel_scroll[Tab::Tools as usize]
+                                        .set_offset(point(px(0.), px(0.)));
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(button("quick-transition", "自动过渡", false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.auto_transition(cx)),
+                        ))
+                        .child(button("quick-deflicker", "分析并去闪烁", false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.apply_deflicker(cx)),
+                        )),
+                )
+            })
             .child(transport)
     }
 
@@ -1705,6 +2308,21 @@ impl TimelapseApp {
                 .rounded_md()
                 .cursor_pointer()
                 .bg(rgb(if active { BG3 } else { BG1 }))
+                .hover(|s| s.bg(rgb(BG3)))
+                .relative()
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(rgb(ACCENT))
+                            .with_animation("tab-indicator", ease_out(160), |bar, t| {
+                                bar.w(px(12. + 24. * t)).opacity(t)
+                            }),
+                    )
+                })
                 .text_color(rgb(if active { TEXT } else { MUTED }))
                 .text_sm()
                 .child(text)
@@ -1714,7 +2332,6 @@ impl TimelapseApp {
             Tab::Adjust => self.adjust_tab(cx),
             Tab::Tools => self.tools_tab(cx),
             Tab::Render => self.render_tab(cx),
-            Tab::Settings => self.settings_tab(cx),
         };
 
         div()
@@ -1758,18 +2375,247 @@ impl TimelapseApp {
                         )),
                     ),
             )
-            .child(
+            .child(overlay::scroll_view(
+                "right-scroll",
+                &self.panel_scroll[self.tab as usize],
+                content,
+                self.agent_padding(),
+            ))
+    }
+
+    fn start_agent(&mut self, task: Option<AgentTask>, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(seq) = self.seq.clone() else {
+            return;
+        };
+        let prompt = self.prompt.clone();
+        let selected = self.selected;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
+        self.playing = false;
+        self.original_view = false;
+        self.busy = true;
+        self.agent_running = true;
+        self.agent_status = "准备处理".into();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (events, rx) = unbounded();
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for event in rx {
+                        let _ = tx.send_blocking(Msg::Agent(event));
+                    }
+                });
+                match task {
+                    Some(task) => agent::run(seq, selected, task, &prompt, cancel, events),
+                    None => agent::resume(&seq, cancel, events),
+                }
+            });
+            let _ = tx.send_blocking(Msg::AgentDone(result.map_err(|e| format!("{e:#}"))));
+        });
+        cx.notify();
+    }
+
+    fn agent_tab(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(seq) = &self.seq else {
+            return vec![empty_hint("请先打开图片文件夹")];
+        };
+        let mut out = Vec::new();
+        let prompt = div()
+            .id("agent-prompt")
+            .track_focus(&self.prompt_focus)
+            .min_h(px(78.0))
+            .p_3()
+            .bg(rgb(BG0))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .focus(|s| s.border_color(rgb(ACCENT)))
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, _| this.prompt_focus.focus(window)),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.agent_running {
+                    return;
+                }
+                let key = &event.keystroke;
+                if key.modifiers.control && key.key == "v" {
+                    if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        this.prompt.push_str(&value);
+                    }
+                } else if key.modifiers.control && key.key == "a" {
+                    this.prompt.clear();
+                } else if key.key == "backspace" {
+                    this.prompt.pop();
+                } else if let Some(text) = &key.key_char {
+                    this.prompt.push_str(text);
+                }
+                this.prompt = this.prompt.chars().take(500).collect();
+                cx.notify();
+            }))
+            .child(label(
+                if self.prompt.is_empty() {
+                    "输入或粘贴调色要求".to_string()
+                } else {
+                    self.prompt.clone()
+                },
+                13.,
+                TEXT,
+            ));
+        let mut controls = children![
+            label("发送指令和缩略图统计到模型服务", 11., MUTED),
+            prompt,
+            div()
+                .flex()
+                .gap_2()
+                .child(button("night", "城市夜景", false).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.prompt =
+                            "保留暖色灯火和深蓝天空，压低高光，提亮暗部，轻微去朦胧".into();
+                        cx.notify();
+                    }
+                )))
+                .child(button("natural", "自然色彩", false).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.prompt = "保留现场光线和色彩，轻微提亮阴影，减少高光溢出".into();
+                        cx.notify();
+                    }
+                )))
+                .child(button("paste", "粘贴", false).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            this.prompt = value.chars().take(500).collect();
+                            cx.notify();
+                        }
+                    }
+                ))),
+            info_row(
+                "处理范围",
+                format!("{} 张 · 第 {} 张", seq.images.len(), self.selected + 1)
+            ),
+        ];
+        if self.agent_running {
+            controls.push(self.render_progress().into_any_element());
+            controls.push(
+                button("agent-cancel", "取消任务", false)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_render(cx)))
+                    .into_any_element(),
+            );
+        } else if !self.busy {
+            for (id, title, task) in [
+                ("agent-preview", "应用调色并预览", AgentTask::Preview),
+                ("agent-photo", "导出当前照片", AgentTask::Photo),
+                ("agent-video", "一键生成延时视频", AgentTask::Video),
+            ] {
+                controls.push(
+                    button(id, title, task == AgentTask::Video)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.start_agent(Some(task), cx)
+                        }))
+                        .into_any_element(),
+                );
+            }
+            if agent::can_resume(&seq.folder) {
+                controls.push(
+                    button("agent-resume", "继续上次任务", false)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.start_agent(None, cx)),
+                        )
+                        .into_any_element(),
+                );
+            }
+            if self.before_agent.is_some() {
+                controls.push(
+                    button("undo-agent", "撤销智能调色", false)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.seq = this.before_agent.take();
+                            this.mark_dirty();
+                            this.agent_status = "已恢复上一次调色前的参数".into();
+                            this.request_preview(cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        out.push(section_card("智能调色", controls).into_any_element());
+        if !self.agent_status.is_empty() {
+            out.push(label(self.agent_status.clone(), 12., TEXT).into_any_element());
+        }
+        if self.last_render.is_some() {
+            out.push(
+                button("agent-open", "定位成片", false)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.open_output()))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    fn grade_cards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use AdjustColumn::*;
+        let mut cards = Vec::new();
+        for (title, columns) in [
+            (
+                "质感与细节",
+                &[Texture, Clarity, Dehaze, Sharpen, Noise, ColorNoise][..],
+            ),
+            (
+                "参数曲线",
+                &[CurveShadows, CurveDarks, CurveLights, CurveHighlights],
+            ),
+            (
+                "分区调色",
+                &[
+                    ShadowHue, ShadowSat, MidHue, MidSat, LightHue, LightSat, Balance,
+                ],
+            ),
+            ("效果与构图", &[Vignette, Grain, Crop, Angle]),
+        ] {
+            let rows = columns
+                .iter()
+                .map(|&col| self.slider_row(cx, col).into_any_element())
+                .collect();
+            cards.push(section_card(title, rows).into_any_element());
+        }
+        let mut bands = div().flex().gap_1();
+        for (i, color) in [
+            0xe85959, 0xf39a45, 0xeacf42, 0x53b673, 0x48c7c2, 0x5284e0, 0x986dec, 0xd86bac,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bands = bands.child(
                 div()
-                    .id("right-scroll")
+                    .id(("band", i))
                     .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .p_3()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .children(content),
-            )
+                    .items_center()
+                    .cursor_pointer()
+                    .py_1()
+                    .gap_1()
+                    .rounded_md()
+                    .bg(rgb(if i == self.color_band { BG3 } else { BG1 }))
+                    .child(div().size(px(14.)).rounded_full().bg(rgb(color)))
+                    .child(label(crate::core::model::COLOR_NAMES[i], 10., TEXT))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.color_band = i;
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut rows = vec![bands.into_any_element()];
+        for i in 0..3 {
+            rows.push(
+                self.slider_row(cx, Hsl(self.color_band, i))
+                    .into_any_element(),
+            );
+        }
+        cards.insert(1, section_card("HSL 色彩混合器", rows).into_any_element());
+        cards
     }
 
     fn adjust_tab(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1777,7 +2623,7 @@ impl TimelapseApp {
             return vec![empty_hint("载入序列后可调整曝光、色彩与关键帧")];
         };
         let Some(im) = seq.images.get(self.selected) else {
-            return vec![];
+            return vec![empty_hint("序列中没有图片，可在左侧恢复移出的图片")];
         };
         let mut out = Vec::new();
         out.push(
@@ -1842,9 +2688,9 @@ impl TimelapseApp {
                                 }))
                                 .text_color(rgb(if self.auto_keyframe { ACCENT } else { MUTED }))
                                 .child(if self.auto_keyframe {
-                                    "自动关键帧：开"
+                                    "调整时标记关键帧：开"
                                 } else {
-                                    "自动关键帧：关"
+                                    "调整时标记关键帧：关"
                                 })
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.auto_keyframe = !this.auto_keyframe;
@@ -1869,14 +2715,7 @@ impl TimelapseApp {
                                 .hover(|s| s.bg(rgb(BG3)))
                                 .child("重置")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    if let Some(seq) = &mut this.seq {
-                                        if let Some(im) = seq.images.get_mut(this.selected) {
-                                            im.adj = Default::default();
-                                        }
-                                    }
-                                    this.dirty = true;
-                                    this.request_preview(cx);
-                                    cx.notify();
+                                    this.reset_adjustments(cx);
                                 })),
                         ),
                 )
@@ -1916,6 +2755,64 @@ impl TimelapseApp {
             )
             .into_any_element(),
         );
+        out.push(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    button("import-xmp", "导入 XMP", false).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, _| {
+                            if this.busy {
+                                return;
+                            }
+                            let Some(im) = this
+                                .seq
+                                .as_ref()
+                                .and_then(|seq| seq.images.get(this.selected))
+                                .cloned()
+                            else {
+                                return;
+                            };
+                            let index = this.selected;
+                            let tx = this.tx.clone();
+                            this.busy = true;
+                            std::thread::spawn(move || {
+                                let result = rfd::FileDialog::new()
+                                    .add_filter("Camera Raw", &["xmp"])
+                                    .pick_file()
+                                    .ok_or_else(|| "已取消".to_string())
+                                    .and_then(|path| {
+                                        xmp::read_adjustments(&path, &im).map_err(|e| e.to_string())
+                                    });
+                                let _ = tx.send_blocking(Msg::Preset(index, result));
+                            });
+                        },
+                    )),
+                )
+                .child(
+                    button("sync-grade", "同步至全序列", false).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if this.busy {
+                                return;
+                            }
+                            let Some(seq) = this.seq.as_mut() else {
+                                return;
+                            };
+                            let grade = seq.images[this.selected].adj.clone();
+                            for image in &mut seq.images {
+                                let correction = image.adj.deflicker;
+                                image.adj = grade.clone();
+                                image.adj.deflicker = correction;
+                            }
+                            this.mark_dirty();
+                            this.status = "已同步调色参数".into();
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element(),
+        );
+        out.extend(self.grade_cards(cx));
         let keys = seq.images.iter().filter(|i| i.keyframe).count();
         let duration = seq.images.len() as f32 / seq.render.fps.max(1.0);
         let deflicker_applied = seq
@@ -1977,7 +2874,7 @@ impl TimelapseApp {
         out
     }
 
-    fn slider_row(&self, cx: &mut Context<Self>, col: AdjustColumn) -> Div {
+    fn slider_row(&self, cx: &mut Context<Self>, col: AdjustColumn) -> Stateful<Div> {
         let (min, max, step) = col.range();
         let value = self
             .seq
@@ -1985,33 +2882,24 @@ impl TimelapseApp {
             .and_then(|s| s.images.get(self.selected))
             .map(|im| col.get(&im.adj))
             .unwrap_or(0.0);
-        let segments = 36;
-        let pos = ((value - min) / (max - min)).clamp(0.0, 1.0);
-        let active = (pos * (segments - 1) as f32).round() as usize;
-        let mut track = div()
-            .flex()
-            .items_center()
-            .h(px(18.0))
-            .gap(px(1.0))
-            .flex_1();
-        for i in 0..segments {
-            let v = min + (max - min) * i as f32 / (segments - 1) as f32;
-            let filled = i <= active;
-            track = track.child(
-                div()
-                    .id(("seg", i))
-                    .h(px(if i == active { 16.0 } else { 10.0 }))
-                    .flex_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(if filled { ACCENT } else { 0x2a313a }))
-                    .hover(|s| s.bg(rgb(if filled { 0x8cc0ff } else { 0x3a4350 })))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_adjustment(col, v, cx);
-                    })),
-            );
-        }
-        let display = if col == AdjustColumn::Exposure {
+        let column_id = AdjustColumn::ALL
+            .iter()
+            .position(|&item| item == col)
+            .unwrap();
+        let track = slider_track(
+            cx,
+            col.label(),
+            37,
+            (value - min) / (max - min),
+            ACCENT,
+            move |this, pos, cx| {
+                let v = ((min + (max - min) * pos) / step).round() * step;
+                this.set_adjustment(col, v, cx);
+            },
+        );
+        let display = if col == AdjustColumn::Angle {
+            format!("{value:+.1}°")
+        } else if col == AdjustColumn::Exposure {
             format!("{value:+.2}")
         } else {
             format!("{value:+.0}")
@@ -2019,6 +2907,7 @@ impl TimelapseApp {
         let down = (value - step).max(min);
         let up = (value + step).min(max);
         div()
+            .id(("column", column_id))
             .flex()
             .items_center()
             .gap_2()
@@ -2031,7 +2920,7 @@ impl TimelapseApp {
             )
             .child(
                 div()
-                    .id(("dec", col as usize))
+                    .id(("dec", column_id))
                     .size(px(18.0))
                     .flex_none()
                     .flex()
@@ -2048,7 +2937,7 @@ impl TimelapseApp {
             .child(track)
             .child(
                 div()
-                    .id(("inc", col as usize))
+                    .id(("inc", column_id))
                     .size(px(18.0))
                     .flex_none()
                     .flex()
@@ -2073,14 +2962,180 @@ impl TimelapseApp {
     }
 
     fn tools_tab(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if self.seq.is_none() {
+        if self.seq.as_ref().map_or(true, |seq| seq.images.is_empty()) {
             return vec![empty_hint("载入序列后可使用 HG 向导、自动过渡与去闪烁")];
         }
         vec![
+            self.keyframe_card(cx),
             self.hg_card(cx),
             self.transition_card(cx),
             self.deflicker_card(cx),
         ]
+    }
+
+    fn apply_keyframes(&mut self, undo: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(seq) = &mut self.seq else { return };
+        let mut previous = None;
+        let (keys, transitioned) = if undo {
+            let Some(snapshot) = self.previous_keys.take() else {
+                return;
+            };
+            snapshot
+        } else {
+            let count = self.key_count.parse::<usize>().unwrap_or(0);
+            if !(2..=seq.images.len()).contains(&count) {
+                self.toast = Some((
+                    format!("请输入 2 到 {} 之间的关键帧数量", seq.images.len()),
+                    Instant::now(),
+                ));
+                cx.notify();
+                return;
+            }
+            let keys = crate::core::transition::choose_keyframes(&seq.images, count);
+            previous = Some((
+                seq.images.iter().map(|im| im.keyframe).collect(),
+                seq.workflow.auto_transition,
+            ));
+            (keys, false)
+        };
+        for (image, key) in seq.images.iter_mut().zip(keys) {
+            image.keyframe = key;
+        }
+        seq.workflow.keyframes = seq.keyframe_indices().len();
+        seq.workflow.auto_transition = transitioned;
+        self.status = if undo {
+            "已恢复上一次的关键帧标记".into()
+        } else {
+            format!("已自动标记 {} 个关键帧", seq.workflow.keyframes)
+        };
+        self.mark_dirty();
+        self.previous_keys = previous;
+        cx.notify();
+    }
+
+    fn keyframe_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let seq = self.seq.as_ref().unwrap();
+        let total = seq.images.len();
+        if total < 2 {
+            return section_card(
+                "自动关键帧",
+                children![label("至少需要两张图片", 11., MUTED)],
+            )
+            .into_any_element();
+        }
+        let count = self.key_count.parse::<usize>().unwrap_or(0);
+        let valid = (2..=total).contains(&count);
+        let step = |id, text, increase| {
+            button(id, text, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let value = if increase {
+                    count.saturating_add(1)
+                } else {
+                    count.saturating_sub(1)
+                };
+                this.key_count = value.clamp(2, total).to_string();
+                cx.notify();
+            }))
+        };
+        let input = div()
+            .id("key-count")
+            .track_focus(&self.key_count_focus)
+            .flex_1()
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .bg(rgb(BG0))
+            .border_1()
+            .border_color(rgb(if valid { BORDER } else { RED }))
+            .focus(|s| s.border_color(rgb(ACCENT)).bg(rgb(0x203247)))
+            .cursor_text()
+            .child(self.key_count.clone())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.key_count_focus.focus(window);
+                    this.key_count_selected = true;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                match key.key.as_str() {
+                    "escape" => this.focus_workspace(window),
+                    "enter" => {
+                        this.apply_keyframes(false, cx);
+                        this.focus_workspace(window);
+                    }
+                    "a" if key.modifiers.control => this.key_count_selected = true,
+                    "backspace" | "delete" => {
+                        if this.key_count_selected || key.key == "delete" {
+                            this.key_count.clear();
+                        } else {
+                            this.key_count.pop();
+                        }
+                        this.key_count_selected = false;
+                    }
+                    digit
+                        if digit.len() == 1
+                            && digit.as_bytes()[0].is_ascii_digit()
+                            && !key.modifiers.modified() =>
+                    {
+                        if this.key_count_selected {
+                            this.key_count.clear();
+                            this.key_count_selected = false;
+                        }
+                        if this.key_count.len() < 10 {
+                            this.key_count.push_str(digit);
+                        }
+                    }
+                    _ => {}
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        section_card(
+            "自动关键帧",
+            children![
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(label("关键帧数量", 12., TEXT))
+                    .child(step("keys-minus", "−", false))
+                    .child(input)
+                    .child(step("keys-plus", "+", true)),
+                label(
+                    format!(
+                        "2–{total} 个，含首尾 · 已标记 {} 个",
+                        seq.keyframe_indices().len()
+                    ),
+                    11.,
+                    if valid { MUTED } else { RED }
+                ),
+                label("按亮度、曝光和色彩变化选帧，替换现有标记。", 11., MUTED),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button("generate-keys", "自动标记", valid && !self.busy)
+                            .flex_1()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.apply_keyframes(false, cx)
+                            }))
+                    )
+                    .when(self.previous_keys.is_some(), |el| el.child(
+                        button("undo-keys", "撤销标记", false).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.apply_keyframes(true, cx)
+                        ))
+                    ))
+            ],
+        )
+        .into_any_element()
     }
 
     fn hg_card(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2361,14 +3416,13 @@ impl TimelapseApp {
                     "需要 FFmpeg",
                     children![
                         label(
-                            "未找到可用的 FFmpeg。首次运行会自动安装；也可在设置页手动下载、导入或切换版本。",
+                            "未找到可用的 FFmpeg。程序会自动联网安装；也可在设置页手动安装或切换版本。",
                             10.0,
                             MUTED
                         ),
                         button("goto-ffmpeg-settings", "前往设置", true).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.tab = Tab::Settings;
-                                cx.notify();
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_settings(settings::Page::Video,window,cx);
                             })
                         ),
                     ],
@@ -2588,9 +3642,9 @@ impl TimelapseApp {
                             cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_render(cx)),
                         )
                     } else {
-                        button("start-render", "开始渲染", true).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.start_render(cx)),
-                        )
+                        button("start-render", "开始渲染", true).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.start_render(window, cx),
+                        ))
                     },
                     div()
                         .flex()
@@ -2621,6 +3675,7 @@ impl TimelapseApp {
                 };
                 (pct, format!("{stage}  {done}/{total}"))
             }
+            None if self.agent_running => (0.0, self.agent_status.clone()),
             None if self.render_running => (0.0, "准备中…".to_string()),
             None => (
                 0.0,
@@ -2661,32 +3716,16 @@ impl TimelapseApp {
         max: f32,
         step: f32,
     ) -> Div {
-        let segments = 36;
-        let pos = ((value - min) / (max - min)).clamp(0.0, 1.0);
-        let active = (pos * (segments - 1) as f32).round() as usize;
-        let mut track = div()
-            .flex()
-            .items_center()
-            .h(px(16.0))
-            .gap(px(1.0))
-            .flex_1();
-        for i in 0..segments {
-            let v = min + (max - min) * i as f32 / (segments - 1) as f32;
-            let filled = i <= active;
-            track = track.child(
-                div()
-                    .id(("sett", i))
-                    .h(px(if i == active { 14.0 } else { 9.0 }))
-                    .flex_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(if filled { AMBER } else { 0x2a313a }))
-                    .hover(|s| s.bg(rgb(if filled { 0xf3c887 } else { 0x3a4350 })))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_setting(which, v, cx);
-                    })),
-            );
-        }
+        let track = slider_track(
+            cx,
+            name,
+            36,
+            (value - min) / (max - min),
+            AMBER,
+            move |this, pos, cx| {
+                this.set_setting(which, min + (max - min) * pos, cx);
+            },
+        );
         let down = (value - step).max(min);
         let up = (value + step).min(max);
         div()
@@ -2752,7 +3791,7 @@ impl TimelapseApp {
                 Setting::DeflickerSmooth => seq.settings.deflicker_smoothing = value,
             }
         }
-        self.dirty = true;
+        self.mark_dirty();
         cx.notify();
     }
 
@@ -2766,32 +3805,16 @@ impl TimelapseApp {
         max: f32,
         _step: f32,
     ) -> Div {
-        let segments = 36;
-        let pos = ((value - min) / (max - min)).clamp(0.0, 1.0);
-        let active = (pos * (segments - 1) as f32).round() as usize;
-        let mut track = div()
-            .flex()
-            .items_center()
-            .h(px(16.0))
-            .gap(px(1.0))
-            .flex_1();
-        for i in 0..segments {
-            let v = min + (max - min) * i as f32 / (segments - 1) as f32;
-            let filled = i <= active;
-            track = track.child(
-                div()
-                    .id(("rend", i))
-                    .h(px(if i == active { 14.0 } else { 9.0 }))
-                    .flex_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(if filled { ACCENT } else { 0x2a313a }))
-                    .hover(|s| s.bg(rgb(if filled { 0x8cc0ff } else { 0x3a4350 })))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_render_value(which, v, cx);
-                    })),
-            );
-        }
+        let track = slider_track(
+            cx,
+            name,
+            36,
+            (value - min) / (max - min),
+            ACCENT,
+            move |this, pos, cx| {
+                this.set_render_value(which, min + (max - min) * pos, cx);
+            },
+        );
         div()
             .flex()
             .items_center()
@@ -2829,11 +3852,11 @@ impl TimelapseApp {
                 RenderSetting::Bitrate => seq.render.bitrate_mbps = value,
             }
         }
-        self.dirty = true;
+        self.mark_dirty();
         cx.notify();
     }
 
-    fn status_bar(&self) -> Div {
+    fn status_bar(&self, window: &Window) -> Div {
         let (count, fps, folder) = match &self.seq {
             Some(s) => (s.images.len(), s.render.fps, s.folder.display().to_string()),
             None => (0, 25.0, "—".into()),
@@ -2899,7 +3922,12 @@ impl TimelapseApp {
             ))
             .child(label(format!("亮度 {luma:.3} · EV {ev:+.2}"), 10.0, MUTED))
             .child(label(folder, 10.0, 0x65707c))
-            .when_some(self.toast.clone(), |el, (text, _)| {
+            .when_some(self.toast.clone(), |el, (text, at)| {
+                let elapsed = at.elapsed().as_secs_f32();
+                let opacity = (elapsed / 0.14).min((4.0 - elapsed) / 0.2).clamp(0., 1.);
+                if opacity < 1. && elapsed < 4. {
+                    window.request_animation_frame();
+                }
                 el.child(
                     div()
                         .px_2()
@@ -2907,6 +3935,7 @@ impl TimelapseApp {
                         .rounded_sm()
                         .bg(rgb(0x203247))
                         .text_color(rgb(ACCENT))
+                        .opacity(opacity)
                         .child(label(text, 10.0, ACCENT)),
                 )
             })
@@ -2938,8 +3967,8 @@ fn alpha(hex: u32, a: f32) -> Rgba {
 fn section_card(title: &'static str, children: Vec<AnyElement>) -> Div {
     div()
         .w_full()
+        .flex_none()
         .min_w(px(0.0))
-        .overflow_hidden()
         .p_3()
         .rounded_lg()
         .bg(rgb(BG2))
@@ -3090,7 +4119,7 @@ fn rate_button(
             if let Some(seq) = &mut this.seq {
                 seq.render.rate_control = value;
             }
-            this.dirty = true;
+            this.mark_dirty();
             cx.notify();
         }))
 }
@@ -3116,7 +4145,7 @@ fn encoder_button(
             if let Some(seq) = &mut this.seq {
                 seq.render.encoder_preset = value;
             }
-            this.dirty = true;
+            this.mark_dirty();
             cx.notify();
         }))
 }
@@ -3216,6 +4245,61 @@ fn preset_fps(r: &RenderSettings, cx: &mut Context<TimelapseApp>) -> Div {
     row
 }
 
+// One hit target and one canvas per slider. Keep the same discrete steps as the buttons.
+fn slider_track(
+    cx: &mut Context<TimelapseApp>,
+    id: &'static str,
+    segments: usize,
+    position: f32,
+    color: u32,
+    set: impl Fn(&mut TimelapseApp, f32, &mut Context<TimelapseApp>) + 'static,
+) -> Stateful<Div> {
+    let active = (position.clamp(0., 1.) * (segments - 1) as f32).round() as usize;
+    let height = if segments == 37 { 18. } else { 16. };
+    let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
+    let painted = bounds.clone();
+    let index = move |bounds: Bounds<Pixels>, x: Pixels| {
+        let ratio = f32::from(x - bounds.left()) / f32::from(bounds.size.width).max(1.);
+        ((ratio * segments as f32) as usize).min(segments - 1)
+    };
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(height))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            let i = index(bounds.get(), event.position().x);
+            set(this, i as f32 / (segments - 1) as f32, cx);
+        }))
+        .on_mouse_move(|_, window, _| window.refresh())
+        .child(
+            canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds, hitbox, window, _| {
+                    painted.set(bounds);
+                    let hover = hitbox
+                        .is_hovered(window)
+                        .then(|| index(bounds, window.mouse_position().x));
+                    let pitch = bounds.size.width / segments as f32;
+                    for i in 0..segments {
+                        let h = px(if i == active {
+                            height - 2.
+                        } else {
+                            height * 0.56
+                        });
+                        let x = bounds.left() + pitch * i as f32;
+                        let y = bounds.top() + (bounds.size.height - h) / 2.;
+                        let rect = Bounds::new(point(x, y), size((pitch - px(1.)).max(px(1.)), h));
+                        let base = if i <= active { color } else { 0x2a313a };
+                        let fill_color = if hover == Some(i) { 0x95c7ff } else { base };
+                        window.paint_quad(fill(rect, rgb(fill_color)).corner_radii(px(1.)));
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
 fn toggle_row(
     text: &'static str,
     on: bool,
@@ -3242,7 +4326,9 @@ fn toggle_row(
                         .size(px(12.0))
                         .rounded_full()
                         .bg(rgb(if on { 0x07101a } else { 0x7a8492 }))
-                        .when(on, |el| el.ml(px(14.0))),
+                        .with_animation(("switch", on as usize), ease_out(130), move |knob, t| {
+                            knob.ml(px(14.0 * if on { t } else { 1.0 - t }))
+                        }),
                 ),
         )
         .on_click(listener)
@@ -3257,8 +4343,9 @@ impl Drop for TimelapseApp {
 }
 
 impl Render for TimelapseApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -3266,6 +4353,18 @@ impl Render for TimelapseApp {
             .text_color(rgb(TEXT))
             .font_family("Microsoft YaHei")
             .text_sm()
+            .track_focus(&self.workspace_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_shortcut(event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, _| {
+                    if this.settings.is_none() {
+                        this.workspace_focus.focus(window);
+                    }
+                }),
+            )
             .child(self.title_bar())
             .child(self.top_bar(cx))
             .child(
@@ -3277,7 +4376,11 @@ impl Render for TimelapseApp {
                     .child(self.center_panel(cx))
                     .child(self.right_panel(cx)),
             )
-            .child(self.status_bar())
+            .child(self.status_bar(window))
+            .child(self.agent_window(window, cx))
+            .when_some(self.settings.as_ref(), |root, dialog| {
+                root.child(self.settings_dialog(dialog, window, cx))
+            })
     }
 }
 

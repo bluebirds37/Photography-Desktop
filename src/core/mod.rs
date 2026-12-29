@@ -8,3 +8,6 @@ pub mod model;
 pub mod render;
 pub mod transition;
 pub mod xmp;
+
+pub mod agent;
+pub mod grade;

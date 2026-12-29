@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use timelapse_assistant::core::analysis::{import_folder, visual_curve_from_thumbs};
 use timelapse_assistant::core::deflicker::{compute_deflicker, flicker_score, DeflickerOptions};
 use timelapse_assistant::core::holy_grail::{apply_hg, apply_to_images, inputs, HGOptions};
@@ -35,6 +35,57 @@ fn run() -> Result<()> {
         .split_first()
         .ok_or_else(|| anyhow!("missing command"))?;
     match cmd.as_str() {
+        "agent" => {
+            use timelapse_assistant::core::agent::{self, Event, Task};
+            let folder = PathBuf::from(rest.first().ok_or_else(|| anyhow!("folder"))?);
+            let mut seq = import_folder(&folder, Sequence::load(&folder)?, None)?;
+            let mode = rest.get(1).map(String::as_str).unwrap_or("video");
+            let prompt = rest
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("自然调色，保持高光细节");
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for event in rx {
+                        match event {
+                            Event::Stage(s) => println!("{s}"),
+                            Event::Graded(graded) => {
+                                seq = *graded;
+                                println!(
+                                    "调色方案 {}",
+                                    serde_json::to_string(&seq.images[0].adj).unwrap()
+                                );
+                            }
+                            Event::Render(RenderEvent::Progress { done, total, .. }) => {
+                                println!("渲染 {done}/{total}")
+                            }
+                            Event::Render(RenderEvent::Stage(s)) => println!("{s}"),
+                            Event::Finished(path) => println!("成片 {}", path.display()),
+                            _ => {}
+                        }
+                    }
+                });
+                let input = Sequence::load(&folder)?.context("未找到项目")?;
+                match mode {
+                    "resume" => agent::resume(&input, cancel, tx),
+                    "preview" | "photo" | "video" => {
+                        let task = match mode {
+                            "photo" => Task::Photo,
+                            "preview" => Task::Preview,
+                            _ => Task::Video,
+                        };
+                        agent::run(input, 0, task, prompt, cancel, tx)
+                    }
+                    _ => Err(anyhow!(
+                        "agent <folder> [preview|photo|video|resume] [prompt]"
+                    )),
+                }
+            });
+            seq.save()?;
+            result
+        }
         "demo" => demo(PathBuf::from(
             rest.first().ok_or_else(|| anyhow!("folder"))?,
         )),

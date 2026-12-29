@@ -2,7 +2,7 @@
 //!
 //! Components live next to the executable (`<app>/components/ffmpeg/<version>`)
 //! with an AppData fallback when the install directory is read-only. On first
-//! run the app imports a system FFmpeg if one exists, otherwise downloads the
+//! run the app uses an available system FFmpeg or otherwise downloads the
 //! official gyan.dev essentials build. Settings can install, switch, uninstall
 //! versions, import a system copy, or fall back to the system executable.
 
@@ -233,8 +233,19 @@ pub fn status() -> FfmpegStatus {
     }
 }
 
+pub(super) fn command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub fn detect_version(exe: &Path) -> Option<String> {
-    let out = Command::new(exe).arg("-version").output().ok()?;
+    let out = command(exe).arg("-version").output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -556,32 +567,24 @@ pub fn import_system() -> Result<ManagedVersion> {
     register(version, dir, "system")
 }
 
-/// Called once on first launch. Imports a system build when available, otherwise
-/// downloads the official essentials build.
+/// Install automatically whenever no usable FFmpeg is available.
 pub fn should_auto_install() -> bool {
-    let m = load_manifest();
-    !m.auto_attempted && m.versions.is_empty()
+    find_ffmpeg().is_none()
 }
 
 pub fn auto_install(tx: Sender<InstallEvent>) {
-    let m = load_manifest();
-    if m.auto_attempted || !m.versions.is_empty() {
+    if !should_auto_install() {
         return;
     }
-    let result = if system_ffmpeg().is_some() {
-        let _ = tx.send(InstallEvent::Stage("导入系统 FFmpeg".into()));
-        import_system().map(|v| v.version)
-    } else {
-        // The npm mirror is fast in mainland China; fall back to the official
-        // latest essentials build if the mirror is unavailable.
-        match download_and_install(MIRROR_URL, tx.clone()) {
-            Ok(v) => Ok(v.version),
-            Err(first) => {
-                let _ = tx.send(InstallEvent::Stage(format!(
-                    "镜像安装失败，尝试官方源: {first}"
-                )));
-                download_and_install(LATEST_URL, tx.clone()).map(|v| v.version)
-            }
+    // Try the fast mirror first, then the official build.
+    let result = match download_and_install(MIRROR_URL, tx.clone()) {
+        Ok(v) => Ok(v.version),
+        Err(first) => {
+            log::warn!("FFmpeg 镜像安装失败，尝试官方源: {first:#}");
+            let _ = tx.send(InstallEvent::Stage(format!(
+                "镜像安装失败，尝试官方源: {first}"
+            )));
+            download_and_install(LATEST_URL, tx.clone()).map(|v| v.version)
         }
     };
     let mut m = load_manifest();

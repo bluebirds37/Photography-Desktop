@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::core::model::{ImageEntry, Sequence};
+use crate::core::model::{AdjustColumn, Adjustments, ImageEntry, Sequence};
 
 fn f(v: f32) -> String {
     let s = format!("{:.4}", v);
@@ -76,6 +76,16 @@ fn full_document(im: &ImageEntry) -> String {
 /// Update a tag in an existing XMP document, inserting it before the closing
 /// description if needed. Returns false when the document has no description.
 fn set_tag(xml: &mut String, tag: &str, value: &str) -> bool {
+    for quote in ['"', '\''] {
+        let attr = format!("{tag}={quote}");
+        if let Some(start) = xml.find(&attr) {
+            let begin = start + attr.len();
+            if let Some(end) = xml[begin..].find(quote) {
+                xml.replace_range(begin..begin + end, value);
+                return true;
+            }
+        }
+    }
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     if let Some(start) = xml.find(&open) {
@@ -83,6 +93,15 @@ fn set_tag(xml: &mut String, tag: &str, value: &str) -> bool {
             let end = start + end_rel + close.len();
             xml.replace_range(start..end, &format!("{open}{value}{close}"));
             return true;
+        }
+    }
+    if let Some(pos) = xml.find("<rdf:Description") {
+        if let Some(end) = xml[pos..].find('>') {
+            let end = pos + end;
+            if xml[..end].ends_with('/') {
+                xml.insert_str(end - 1, &format!(" {tag}=\"{value}\""));
+                return true;
+            }
         }
     }
     if let Some(pos) = xml.find("</rdf:Description>") {
@@ -109,7 +128,12 @@ fn ensure_namespaces(xml: &mut String) -> bool {
         insert.push_str(" xmlns:lrt=\"urn:timelapse-assistant:workflow:1.0\"");
     }
     if !insert.is_empty() {
-        xml.insert_str(end, &insert);
+        let position = if xml[..end].ends_with('/') {
+            end - 1
+        } else {
+            end
+        };
+        xml.insert_str(position, &insert);
     }
     true
 }
@@ -123,6 +147,103 @@ pub fn sidecar_path(folder: &Path, im: &ImageEntry) -> PathBuf {
                 .unwrap_or_default(),
         )
         .with_extension("xmp")
+}
+
+fn columns() -> impl Iterator<Item = (AdjustColumn, String)> {
+    use AdjustColumn::*;
+    let tags = [
+        (Contrast, "Contrast2012"),
+        (Highlights, "Highlights2012"),
+        (Shadows, "Shadows2012"),
+        (Whites, "Whites2012"),
+        (Blacks, "Blacks2012"),
+        (Saturation, "Saturation"),
+        (Vibrance, "Vibrance"),
+        (Texture, "Texture"),
+        (Clarity, "Clarity2012"),
+        (Dehaze, "Dehaze"),
+        (Vignette, "PostCropVignetteAmount"),
+        (Grain, "GrainAmount"),
+        (Sharpen, "Sharpness"),
+        (Noise, "LuminanceSmoothing"),
+        (ColorNoise, "ColorNoiseReduction"),
+        (CurveShadows, "ParametricShadows"),
+        (CurveDarks, "ParametricDarks"),
+        (CurveLights, "ParametricLights"),
+        (CurveHighlights, "ParametricHighlights"),
+        (ShadowHue, "SplitToningShadowHue"),
+        (ShadowSat, "SplitToningShadowSaturation"),
+        (MidHue, "ColorGradeMidtoneHue"),
+        (MidSat, "ColorGradeMidtoneSat"),
+        (LightHue, "SplitToningHighlightHue"),
+        (LightSat, "SplitToningHighlightSaturation"),
+        (Balance, "SplitToningBalance"),
+        (Angle, "CropAngle"),
+    ];
+    tags.into_iter()
+        .map(|(col, tag)| (col, format!("crs:{tag}")))
+        .chain(
+            super::model::COLOR_TAGS
+                .iter()
+                .enumerate()
+                .flat_map(|(i, color)| {
+                    ["Hue", "Saturation", "Luminance"]
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(j, tag)| (Hsl(i, j), format!("crs:{tag}Adjustment{color}")))
+                }),
+        )
+}
+
+fn number(xml: &str, tag: &str) -> Option<f32> {
+    let text = if let Some((_, rest)) = xml.split_once(&format!("<{tag}>")) {
+        rest.split_once('<')?.0
+    } else {
+        let rest = xml.split_once(&format!("{tag}="))?.1;
+        let quote = rest.chars().next()?;
+        if !matches!(quote, '\'' | '"') {
+            return None;
+        }
+        rest[1..].split_once(quote)?.0
+    };
+    text.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+pub fn read_adjustments(path: &Path, im: &ImageEntry) -> Result<Adjustments> {
+    let xml = std::fs::read_to_string(path)?;
+    let mut a = im.adj.clone();
+    let mut found = false;
+    for (col, tag) in columns().chain([
+        (AdjustColumn::Exposure, "crs:Exposure2012".into()),
+        (AdjustColumn::Tint, "crs:Tint".into()),
+    ]) {
+        if let Some(value) = number(&xml, &tag) {
+            let (min, max, _) = col.range();
+            col.set(&mut a, value.clamp(min, max));
+            found = true;
+        }
+    }
+    if let Some(temp) = number(&xml, "crs:Temperature") {
+        a.temperature = ((temp - 5500.) / 20.).clamp(-100., 100.);
+        found = true;
+    }
+    if let Some(value) = number(&xml, "lrt:Exposure2012") {
+        a.exposure = value.clamp(-5., 5.);
+        a.deflicker = number(&xml, "lrt:Deflicker").unwrap_or(0.).clamp(-5., 5.);
+    } else if number(&xml, "crs:Exposure2012").is_some() {
+        a.deflicker = 0.;
+    }
+    if let (Some(left), Some(right)) = (number(&xml, "crs:CropLeft"), number(&xml, "crs:CropRight"))
+    {
+        let aspect = im.width.max(1) as f32 / im.height.max(1) as f32;
+        let angle = a.angle.to_radians();
+        let scale =
+            (right - left) * (angle.cos().abs() + angle.sin().abs() * aspect.max(1. / aspect));
+        a.crop = ((1. - scale) * 100.).clamp(0., 75.);
+        found = true;
+    }
+    anyhow::ensure!(found, "没有可读取的 Camera Raw 调色参数");
+    Ok(a)
 }
 
 pub fn write_sidecar(folder: &Path, im: &ImageEntry) -> Result<PathBuf> {
@@ -148,13 +269,6 @@ pub fn write_sidecar(folder: &Path, im: &ImageEntry) -> Result<PathBuf> {
         set_tag(&mut xml, "crs:Tint", &f(tint));
     }
     set_tag(&mut xml, "crs:Exposure2012", &f(total_ev));
-    set_tag(&mut xml, "crs:Contrast2012", &f(im.adj.contrast));
-    set_tag(&mut xml, "crs:Highlights2012", &f(im.adj.highlights));
-    set_tag(&mut xml, "crs:Shadows2012", &f(im.adj.shadows));
-    set_tag(&mut xml, "crs:Whites2012", &f(im.adj.whites));
-    set_tag(&mut xml, "crs:Blacks2012", &f(im.adj.blacks));
-    set_tag(&mut xml, "crs:Saturation", &f(im.adj.saturation));
-    set_tag(&mut xml, "crs:Vibrance", &f(im.adj.vibrance));
     set_tag(
         &mut xml,
         "lrt:Keyframe",
@@ -162,12 +276,35 @@ pub fn write_sidecar(folder: &Path, im: &ImageEntry) -> Result<PathBuf> {
     );
     set_tag(&mut xml, "lrt:Deflicker", &f(im.adj.deflicker));
     set_tag(&mut xml, "lrt:Exposure2012", &f(im.adj.exposure));
-    if !xml.contains("<crs:Exposure2012>") {
+    if !xml.contains("<crs:Exposure2012>") && !xml.contains("crs:Exposure2012=") {
         // The existing sidecar may be self-closing or otherwise unwritable;
         // fall back to a complete document rather than silently losing edits.
         xml = full_document(im);
     }
 
+    let a = &im.adj;
+    for (col, tag) in columns() {
+        set_tag(&mut xml, &tag, &f(col.get(a)));
+    }
+    if a.crop != 0. || a.angle != 0. {
+        let angle = a.angle.to_radians();
+        let aspect = im.width.max(1) as f32 / im.height.max(1) as f32;
+        let border = (1.0
+            - (1.0 - a.crop / 100.)
+                / (angle.cos().abs() + angle.sin().abs() * aspect.max(1. / aspect)))
+            / 2.;
+        set_tag(&mut xml, "crs:HasCrop", "True");
+        for tag in ["CropLeft", "CropTop"] {
+            set_tag(&mut xml, &format!("crs:{tag}"), &f(border));
+        }
+        for tag in ["CropRight", "CropBottom"] {
+            set_tag(&mut xml, &format!("crs:{tag}"), &f(1. - border));
+        }
+        set_tag(&mut xml, "crs:CropAngle", &f(a.angle));
+    }
+    if a.crop == 0. && a.angle == 0. {
+        set_tag(&mut xml, "crs:HasCrop", "False");
+    }
     let tmp = path.with_extension("xmp.tmp");
     std::fs::write(&tmp, xml).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, &path)?;
@@ -243,5 +380,29 @@ mod tests {
             sidecar_path(Path::new("C:/seq"), &im),
             PathBuf::from("C:/seq/IMG_0001.xmp")
         );
+    }
+
+    #[test]
+    fn reads_attribute_and_element_adjustments() {
+        let dir = std::env::temp_dir().join(format!("tl-xmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut im = image(0.);
+        im.adj.clarity = 15.;
+        im.adj.hsl[5][0] = -12.;
+        im.adj.deflicker = 0.15;
+        let path = sidecar_path(&dir, &im);
+        std::fs::write(
+            &path,
+            r#"<rdf:Description crs:Clarity2012="2" dc:title="Example"/>"#,
+        )
+        .unwrap();
+        write_sidecar(&dir, &im).unwrap();
+        let xml = std::fs::read_to_string(&path).unwrap();
+        assert!(xml.contains("dc:title=\"Example\""));
+        let adj = read_adjustments(&path, &ImageEntry::default()).unwrap();
+        assert_eq!(adj.clarity, 15.);
+        assert_eq!(adj.hsl[5][0], -12.);
+        assert_eq!(adj.deflicker, 0.15);
+        std::fs::remove_file(path).unwrap();
     }
 }

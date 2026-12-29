@@ -28,24 +28,41 @@ fn normalize(values: &[f32]) -> (Vec<f32>, f32, f32) {
     )
 }
 
-pub fn graph_view(seq: &Sequence, selected: usize) -> AnyElement {
-    let n = seq.images.len();
-    // Show the brightness the viewer will actually see: the analyzed luma with
-    // the current exposure and deflicker corrections applied.
-    let luma: Vec<f32> = seq
-        .images
-        .iter()
-        .map(|im| {
-            (im.luma.max(1e-6) * im.adj.total_ev().exp2())
-                .max(1e-6)
-                .log2()
-        })
-        .collect();
-    let exposure: Vec<f32> = seq.images.iter().map(|im| im.adj.exposure).collect();
-    let (luma_n, _, _) = normalize(&luma);
-    let (exp_n, _, _) = normalize(&exposure);
-    let keys: Vec<usize> = (0..n).filter(|&i| seq.images[i].keyframe).collect();
+pub struct Curves {
+    luma: Vec<f32>,
+    exposure: Vec<f32>,
+    keys: Vec<usize>,
+}
 
+impl Curves {
+    pub fn new(seq: &Sequence) -> Self {
+        let n = seq.images.len();
+        // Show the brightness the viewer will actually see: the analyzed luma with
+        // the current exposure and deflicker corrections applied.
+        let luma: Vec<f32> = seq
+            .images
+            .iter()
+            .map(|im| {
+                (im.luma.max(1e-6) * im.adj.total_ev().exp2())
+                    .max(1e-6)
+                    .log2()
+            })
+            .collect();
+        let exposure: Vec<f32> = seq.images.iter().map(|im| im.adj.exposure).collect();
+        let (luma_n, _, _) = normalize(&luma);
+        let (exp_n, _, _) = normalize(&exposure);
+        let keys: Vec<usize> = (0..n).filter(|&i| seq.images[i].keyframe).collect();
+
+        Self {
+            luma: luma_n,
+            exposure: exp_n,
+            keys,
+        }
+    }
+}
+
+pub fn graph_view(curves: std::sync::Arc<Curves>, selected: usize) -> AnyElement {
+    let n = curves.luma.len();
     let canvas_el = canvas(
         |_, _, _| {},
         move |bounds, _: (), window, _cx| {
@@ -73,7 +90,7 @@ pub fn graph_view(seq: &Sequence, selected: usize) -> AnyElement {
                 }
             }
             // Vertical keyframe ticks.
-            for &k in &keys {
+            for &k in &curves.keys {
                 let x = x_at(k);
                 let mut b = PathBuilder::stroke(px(1.0));
                 b.move_to(point(x, oy));
@@ -83,7 +100,7 @@ pub fn graph_view(seq: &Sequence, selected: usize) -> AnyElement {
                 }
             }
             // Curves.
-            for (series, color) in [(&luma_n, CYAN), (&exp_n, AMBER)] {
+            for (series, color) in [(&curves.luma, CYAN), (&curves.exposure, AMBER)] {
                 if series.len() < 2 {
                     continue;
                 }

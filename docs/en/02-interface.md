@@ -11,8 +11,8 @@ The window is a fixed five-region layout: a custom title bar, a top toolbar, a l
 | Region | Size | Purpose |
 |--------|------|---------|
 | Title bar | 34 px high | Drag the window; native close / minimize / maximize |
-| Top toolbar | 58 px high | Open, save, rescan, workflow state, FFmpeg, render, settings |
-| Left sequence list | 284 px wide | Browse and select frames, see EV and luminance |
+| Top toolbar | 58 px high | Open, save, rescan, workflow state, render, settings |
+| Left sequence list | 322 px wide | Browse and select frames, see EV and luminance |
 | Centre preview | flexible | Image preview, transport, luminance / exposure graph |
 | Right work tabs | 360 px wide | Adjust, Tools, Render |
 | Status bar | 28 px high | Current action, progress, frame count, fps, luminance, EV, path, toast |
@@ -25,16 +25,16 @@ Left to right:
 
 | Control | Behaviour |
 |---------|-----------|
-| `TL` mark and subtitle | Decorative |
+
 | Open folder | Pick a directory and import a sequence |
 | Save | Write `project.json` immediately (normally 2-second debounced autosave) |
 | Rescan | Re-import the current directory; filenames, luminance and thumbnails refresh |
 | Workflow steps | Initialize → Keyframes → HG wizard → Auto transition → Deflicker → Render; completed steps are highlighted |
-| FFmpeg pill | Shows source/version; click to open Settings |
+
 | Render video | Same as **Start render** on the Render tab; checks FFmpeg first |
 | Gear | Open / close the Settings dialog |
 
-**Save**, **Rescan**, **Render video** and the workflow steps appear only after a sequence is loaded. Without a sequence the top bar keeps only Open folder, the FFmpeg pill and the gear.
+**Save**, **Rescan**, **Render video** and the workflow steps appear only after a sequence is loaded. Without a sequence the top bar keeps only Open folder and the gear.
 
 > The workflow strip is read-only and never navigates. It reflects the `workflow` field in the project file and survives a restart.
 
@@ -42,12 +42,12 @@ Left to right:
 
 ![Sequence list](../assets/screenshots/sequence-list.png)
 
-- The header shows **Sequence**, total frame count and keyframe count, plus the hint "click to select a frame";
+- The header shows the sequence name, path and image count. Search by filename, use × to exclude an image or restore excluded images from the header.
 - Each row shows an index (`#0001`), thumbnail, filename, exposure correction (`+0.35 EV`) and mean luminance (`L 0.482`);
 - The selected row is outlined in the accent colour; keyframes carry a yellow marker;
 - Clicking any row switches the current frame. Selection does not start playback;
 - The list scrolls. Importing leaves you on frame 1; `--frame N` selects the requested frame;
-- The empty state shows a "No sequence loaded" card and an **Open folder** button.
+- The empty state includes an Open folder button.
 
 ## 2.4 Centre preview
 
@@ -88,8 +88,8 @@ The right panel has three tabs: **Adjust**, **Tools** and **Render**. Switching 
 ![Adjust tab](../assets/screenshots/adjust.png)
 
 - Header **Single-frame adjustments**, with a yellow badge when the current frame is a keyframe;
-- **Reset** restores all ten creative parameters of the current frame to defaults;
-- Shows the frame number and filename, with the **Auto keyframe** switch on the right;
+- **Reset** restores all adjustments including deflicker of the current frame to defaults;
+- Shows the frame number and filename, with the **Mark on edit** switch on the right;
 - Three cards: Exposure & white balance, Tone, Colour;
 - The **Sequence overview** at the bottom summarises frame and keyframe counts, duration, mean luminance, deflicker before/after, output format and FFmpeg state.
 
@@ -119,13 +119,13 @@ From left to right:
 
 ![Settings dialog](../assets/screenshots/settings.png)
 
-- Opened from the gear or the FFmpeg pill;
+- Open Settings from the gear.
 - A centred 712 px modal with a dimmed backdrop;
-- The main card on the left manages FFmpeg components; the right column holds version, path and action notes;
+- The sidebar offers agent API, video components and shortcuts.
 - Close with the `×` in the top-right or by clicking the backdrop;
 - The UI behind remains visible, but the backdrop intercepts clicks to prevent accidental edits.
 
-Settings contains only app-level preferences (currently FFmpeg). It is deliberately separate from per-frame adjustments and render settings so image operations are not mixed with configuration. See [Settings and FFmpeg](07-settings-ffmpeg.md).
+Press Ctrl + / for shortcuts. Expand, drag or collapse the agent panel at the bottom right.
 
 ## 2.8 Interaction conventions
 

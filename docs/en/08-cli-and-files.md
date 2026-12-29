@@ -115,7 +115,7 @@ done
 
 ### `transition`
 
-> Note: the CLI `transition` currently interpolates only **exposure, temperature and tint**. The UI's **Apply auto transition** interpolates all ten creative columns. For a complete transition, run it once in the UI, or apply it in the GUI before `render`.
+> Note: the CLI `transition` currently interpolates only **exposure, temperature and tint**. The UI's **Apply auto transition** interpolates all creative adjustments. For a complete transition, run it once in the UI, or apply it in the GUI before `render`.
 
 - Requires at least one keyframe; otherwise it returns "no keyframes, mark some in the UI first";
 - Uses the same smooth/linear algorithm and hold rules as the UI;

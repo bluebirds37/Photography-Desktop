@@ -2,7 +2,7 @@
 
 **English** · [简体中文](../zh/10-troubleshooting.md) · [Documentation home](README.md)
 
-This page is organised by symptom, with likely causes, diagnostics and recovery steps. Start with the status bar and the FFmpeg pill; they usually identify the problem.
+This page is organised by symptom, with likely causes, diagnostics and recovery steps. Start with the status bar and the video component settings; they usually identify the problem.
 
 ![FFmpeg settings](../assets/screenshots/settings.png)
 
@@ -61,7 +61,7 @@ If only `project.json` changed (for example keyframes edited via CLI), the UI ke
 
 - **Clicked slider value is slightly off**: the track has 48 segments, so a click lands on a segment value; use `−` / `+` for exact steps.
 - **Too many keyframes after editing**: Auto keyframe is on by default; turn it off at the top-right of the Adjust tab.
-- **Deflicker survives Reset**: Reset only clears the ten creative parameters; use **Clear** on the Tools tab for deflicker.
+- **Clear deflicker**: Reset clears the current frame. Use Clear in Tools for the entire sequence.
 - **Auto transition says two keyframes are required**: mark at least the first and last frames.
 - **Manual edits on middle frames disappear after transition**: transition overwrites everything between keyframes; mark frames you want to keep as keyframes.
 
@@ -93,8 +93,8 @@ Deflicker uses the thumbnail visual curve and does not analyse full-resolution l
 
 ### Start render does nothing
 
-1. Check that the FFmpeg pill is green;
-2. If red, Settings opens automatically — install or import FFmpeg;
+1. Check the FFmpeg executable path in Settings;
+2. If missing, install FFmpeg or use automatic installation on Windows;
 3. Check whether another render is running (the button becomes **Cancel render**);
 4. Check the status bar for an error.
 
@@ -141,7 +141,7 @@ ProRes uses fixed profile 3 quality; CRF and target bitrate do not apply and the
 
 | Symptom | Fix |
 |---------|-----|
-| State stays **FFmpeg required** | Install system FFmpeg (e.g. `brew install ffmpeg`) then **Import system**, or install from an archive |
+| State stays **FFmpeg required** | Install system FFmpeg (e.g. `brew install ffmpeg`) then restart the app, or install from an archive |
 | Download stalls | Check network/proxy; use offline archive installation |
 | Wrong version after import | The version is parsed from `ffmpeg -version`; make sure the correct executable was chosen |
 | Switching has no effect | Restart the app; check `versions.json` and that the directory exists |

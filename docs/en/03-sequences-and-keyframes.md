@@ -69,11 +69,12 @@ Keyframes are anchors for **auto transition**: frames between two keyframes take
 | Mark / unmark | **Mark keyframe** in the preview | Toggles the current frame; status bar confirms |
 | First / last keyframes | **Mark first & last keyframes** on the HG card | Sets frame 1 and the last frame as keyframes |
 | Previous / next keyframe | Two arrow buttons in the preview | Jumps to adjacent keyframes, no wrap |
-| Auto keyframe | Switch on the Adjust tab (default on) | Any slider edit marks the current frame as a keyframe |
+| Mark on edit | Adjust tab, enabled by default | Automatically marks the edited frame |
+| Automatic selection | Tools or preview toolbar | Enter a count including both endpoints. Selection uses luminance, exposure and colour changes. Undo the replacement before the next edit. |
 
 ### Keyframes and interpolation
 
-- With exactly one keyframe, **Apply auto transition** broadcasts that keyframe's values to every frame;
+- The desktop app requires at least two keyframes for auto transition;
 - With zero keyframes the UI reports "At least two keyframes are required" and changes nothing;
 - Keyframe values themselves are never overwritten by interpolation; they are preserved exactly;
 - Frames before the first and after the last keyframe hold the boundary value (no extrapolation);
@@ -121,7 +122,7 @@ For every field see [CLI and file formats](08-cli-and-files.md).
 |-------|---------|-----------|
 | Empty | No sequence imported | Open a folder |
 | Loaded, no keyframes | Analysis and thumbnails only | Mark keyframes or grade directly |
-| One keyframe | Transition broadcasts a single frame | Add first and last keyframes |
+| One keyframe | Another keyframe is required | Add first and last keyframes |
 | Two or more keyframes | Transition is available | Apply it on the Tools tab |
 | Deflicker applied | Every frame has a non-zero `deflicker` EV | Inspect total EV on Adjust |
 | Render complete | `workflow.stage = Finished` | Use **Show in folder** on Render |

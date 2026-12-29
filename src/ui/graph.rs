@@ -37,24 +37,52 @@ fn dot_polygon(cx: f32, cy: f32, r: f32) -> Vec<gpui::Point<gpui::Pixels>> {
         .collect()
 }
 
-pub fn graph_view(seq: &Sequence, selected: usize) -> AnyElement {
-    let n = seq.images.len();
-    // Show the brightness the viewer will actually see: the analyzed luma with
-    // the current exposure and deflicker corrections applied.
-    let luma: Vec<f32> = seq
-        .images
-        .iter()
-        .map(|im| {
-            (im.luma.max(1e-6) * im.adj.total_ev().exp2())
-                .max(1e-6)
-                .log2()
-        })
-        .collect();
-    let exposure: Vec<f32> = seq.images.iter().map(|im| im.adj.exposure).collect();
-    let luma_n = normalize(&luma);
-    let exp_n = normalize(&exposure);
-    let keys: Vec<usize> = (0..n).filter(|&i| seq.images[i].keyframe).collect();
-    let playhead_value = luma_n.get(selected).copied();
+pub struct Curves {
+    luma: Vec<f32>,
+    exposure: Vec<f32>,
+    keys: Vec<usize>,
+    pub luma_range: (f32, f32),
+}
+
+impl Curves {
+    pub fn new(seq: &Sequence) -> Self {
+        let n = seq.images.len();
+        // Show the brightness the viewer will actually see: the analyzed luma with
+        // the current exposure and deflicker corrections applied.
+        let luma: Vec<f32> = seq
+            .images
+            .iter()
+            .map(|im| {
+                (im.luma.max(1e-6) * im.adj.total_ev().exp2())
+                    .max(1e-6)
+                    .log2()
+            })
+            .collect();
+        let exposure: Vec<f32> = seq.images.iter().map(|im| im.adj.exposure).collect();
+        let luma_n = normalize(&luma);
+        let exp_n = normalize(&exposure);
+        let keys: Vec<usize> = (0..n).filter(|&i| seq.images[i].keyframe).collect();
+        let luma_range = if n == 0 {
+            (0.0, 0.0)
+        } else {
+            seq.images
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), im| {
+                    (lo.min(im.luma), hi.max(im.luma))
+                })
+        };
+        Self {
+            luma_range,
+            luma: luma_n,
+            exposure: exp_n,
+            keys,
+        }
+    }
+}
+
+pub fn graph_view(curves: std::sync::Arc<Curves>, selected: usize) -> AnyElement {
+    let n = curves.luma.len();
+    let playhead_value = curves.luma.get(selected).copied();
 
     let canvas_el = canvas(
         |_, _, _| {},
@@ -86,6 +114,9 @@ pub fn graph_view(seq: &Sequence, selected: usize) -> AnyElement {
             }
 
             // Area under the luma curve.
+            let luma_n = &curves.luma;
+            let exp_n = &curves.exposure;
+            let keys = &curves.keys;
             if luma_n.len() >= 2 {
                 let mut b = PathBuilder::fill();
                 b.move_to(point(px(left), px(bottom)));
@@ -101,8 +132,8 @@ pub fn graph_view(seq: &Sequence, selected: usize) -> AnyElement {
 
             // Curves: exposure sits under the primary luma series.
             for (series, color, width, a, dashed) in [
-                (&exp_n, EXPOSURE, 1.3, 0.7, true),
-                (&luma_n, LUMA, 1.8, 1.0, false),
+                (exp_n, EXPOSURE, 1.3, 0.7, true),
+                (luma_n, LUMA, 1.8, 1.0, false),
             ] {
                 if series.len() < 2 {
                     continue;
@@ -125,7 +156,7 @@ pub fn graph_view(seq: &Sequence, selected: usize) -> AnyElement {
             }
 
             // Keyframe diamonds along the top edge.
-            for &k in &keys {
+            for &k in keys {
                 let cx = fx(k);
                 let cy = f32::from(bounds.origin.y) + 8.0;
                 let r = 3.6;

@@ -104,7 +104,7 @@ Here `u = (i − a) / (b − a)` and `a`, `b` are adjacent keyframe indices.
 
 ### Columns
 
-All ten creative columns:
+All creative adjustments, including detail, curves, HSL, colour grading, effects and composition, plus the basic controls below:
 
 ```text
 exposure, temperature, tint, contrast, highlights, shadows, whites, blacks, saturation, vibrance
@@ -117,7 +117,7 @@ exposure, temperature, tint, contrast, highlights, shadows, whites, blacks, satu
 | Keyframe count | Behaviour |
 |----------------|-----------|
 | 0 | "At least two keyframes are required"; nothing changes |
-| 1 | Broadcast that keyframe's values to all frames |
+| 1 | At least two keyframes are required |
 | ≥ 2 | Interpolate between adjacent keyframes; hold values before the first and after the last |
 
 Keyframe values are never overwritten.

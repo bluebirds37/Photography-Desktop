@@ -14,7 +14,7 @@ This page covers system requirements, building from source, launch arguments, fi
 | Memory | 8 GB or more recommended; 4K sequences and multi-pass deflicker use more |
 | Disk | About 30 MB for the app; thumbnails and render frames are extra |
 | Build tools | Rust stable (2021 edition) and a C/C++ linker |
-| FFmpeg | Not required up front. The first run imports a system build or guides installation |
+| FFmpeg | Uses the system build directly. Windows installs it when missing. |
 | Display | Default window 1480×920, minimum 1180×720 |
 
 > The UI uses a dark theme. The title bar is drawn by the app and keeps only the native minimize / maximize / close buttons.
@@ -96,10 +96,10 @@ Started without arguments, the app shows the empty state; click **Open folder** 
 FFmpeg is checked on first launch:
 
 1. Search `PATH` and common install locations (`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`);
-2. When a system FFmpeg is found, import it into the component store and select it (the executable is copied on every platform);
-3. If nothing is found: Windows tries the fast mirror first, then the official source; macOS does not auto-download and asks you to import one in Settings.
+2. Use the system executable directly when available.
+3. Windows installs missing FFmpeg automatically. Install a system build on macOS or Linux.
 
-The FFmpeg pill in the top-right shows **FFmpeg <version>**, **FFmpeg system** or **FFmpeg required**. Click it to open Settings. See [Settings and FFmpeg](07-settings-ffmpeg.md).
+Open the top-right gear and select Video components to check the source and version.
 
 ![FFmpeg card in Settings](../assets/screenshots/settings.png)
 
@@ -146,7 +146,7 @@ Importing creates the following inside the sequence folder:
 1. The empty-state card and the **Open folder** button are visible;
 2. Opening a folder with at least 10 JPEGs populates the thumbnail list;
 3. The centre shows the current frame and the luminance / exposure graph;
-4. The FFmpeg pill is green (**FFmpeg system** or a version number);
+4. Settings → Video components shows the executable path.
 5. Moving any slider on the Adjust tab changes the EV value in the status bar;
 6. After quitting and reopening the same folder, adjustments and keyframes are still there.
 

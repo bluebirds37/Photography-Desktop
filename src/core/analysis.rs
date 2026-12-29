@@ -13,7 +13,9 @@ use anyhow::{anyhow, Context, Result};
 use image::{DynamicImage, RgbaImage};
 use rayon::prelude::*;
 
-use crate::core::image_pipeline::{analyze_pixels, develop, fit, mean_luma, ToneTable};
+use crate::core::image_pipeline::{
+    analyze_pixels, develop_owned, fit, fit_ref, mean_luma, ToneTable,
+};
 use crate::core::model::{supported_extension, ImageEntry, Sequence, PROJECT_DIR, THUMB_DIR};
 
 const THUMB_MAX: u32 = 640;
@@ -108,7 +110,7 @@ pub fn read_exif(path: &Path) -> ExifInfo {
     info
 }
 
-fn is_jpeg(path: &Path) -> bool {
+pub(crate) fn is_jpeg(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -130,33 +132,60 @@ fn is_raw(path: &Path) -> bool {
 
 /// Decode a JPEG at a reduced DCT scale.
 pub fn decode_jpeg_scaled(path: &Path, max_dim: u32) -> Result<DynamicImage> {
-    let img = image::open(path)?;
-    Ok(fit(img, max_dim))
+    let reader = BufReader::new(File::open(path)?);
+    decode_scaled_rgb(reader, max_dim).or_else(|_| Ok(fit(image::open(path)?, max_dim)))
+}
+
+fn decode_scaled_rgb(reader: impl Read, max_dim: u32) -> Result<DynamicImage> {
+    let mut decoder = jpeg_decoder::Decoder::new(reader);
+    decoder.read_info()?;
+    let info = decoder.info().context("JPEG header")?;
+    if info.pixel_format != jpeg_decoder::PixelFormat::RGB24 {
+        return Err(anyhow!("非 RGB JPEG"));
+    }
+    let scale = (max_dim as f32 / info.width.max(info.height) as f32).min(1.0);
+    let (w, h) = decoder.scale(
+        (info.width as f32 * scale).ceil() as u16,
+        (info.height as f32 * scale).ceil() as u16,
+    )?;
+    let pixels = decoder.decode()?;
+    let rgb = image::RgbImage::from_raw(w.into(), h.into(), pixels).context("JPEG pixels")?;
+    Ok(fit(DynamicImage::ImageRgb8(rgb), max_dim))
 }
 
 /// Render every cached thumbnail with the current adjustments and measure its
 /// luminance. The deflicker pass therefore sees the graded image, not just the
 /// original camera histogram.
 pub fn visual_curve_from_thumbs(seq: &Sequence) -> Vec<f32> {
+    visual_curve_cancelable(seq, &std::sync::atomic::AtomicBool::new(false)).unwrap_or_default()
+}
+
+pub fn visual_curve_cancelable(
+    seq: &Sequence,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<f32>> {
     let table = ToneTable::new();
     analysis_pool().install(|| {
         seq.images
             .par_iter()
             .map(|im| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(anyhow!("已取消"));
+                }
                 let src = im
                     .thumb
                     .as_ref()
                     .and_then(|t| image::open(folder_thumb(seq, t)).ok())
                     .or_else(|| decode_preview(&im.path(&seq.folder), 480).ok());
-                match src {
+                Ok(match src {
                     Some(img) => {
                         let mut adj = im.adj.clone();
                         adj.deflicker = 0.0;
-                        let out = develop(&img, &adj, Some(480), &table);
+                        let out = develop_owned(fit(img, 480), &adj, &table);
                         mean_luma(&out).clamp(1e-5, 1.0)
                     }
                     None => (im.luma.max(1e-5) * im.adj.exposure.exp2()).clamp(1e-5, 1.0),
-                }
+                })
             })
             .collect()
     })
@@ -170,6 +199,10 @@ fn folder_thumb(seq: &Sequence, rel: &str) -> PathBuf {
 /// full-size JPEG preview; this is both faster and more robust than demosaicing
 /// for the analysis stage.
 pub fn extract_embedded_jpeg(path: &Path) -> Result<DynamicImage> {
+    embedded_jpeg(path, None)
+}
+
+fn embedded_jpeg(path: &Path, max_dim: Option<u32>) -> Result<DynamicImage> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     // Cap the scan at 96 MB to keep memory bounded on exotic files.
@@ -203,8 +236,14 @@ pub fn extract_embedded_jpeg(path: &Path) -> Result<DynamicImage> {
         i += 1;
     }
     let (size, start) = best.ok_or_else(|| anyhow!("no embedded JPEG preview"))?;
-    let img = image::load_from_memory(&buf[start..start + size])?;
-    Ok(img)
+    let jpeg = &buf[start..start + size];
+    if let Some(max_dim) = max_dim {
+        if let Ok(img) = decode_scaled_rgb(jpeg, max_dim) {
+            return Ok(img);
+        }
+        return Ok(fit(image::load_from_memory(jpeg)?, max_dim));
+    }
+    Ok(image::load_from_memory(jpeg)?)
 }
 
 /// Full decode, including raw demosaicing.
@@ -245,8 +284,8 @@ pub fn decode_preview(path: &Path, max_dim: u32) -> Result<DynamicImage> {
         return decode_jpeg_scaled(path, max_dim);
     }
     if is_raw(path) {
-        match extract_embedded_jpeg(path) {
-            Ok(img) => return Ok(fit(img, max_dim)),
+        match embedded_jpeg(path, Some(max_dim)) {
+            Ok(img) => return Ok(img),
             Err(_) => {
                 #[cfg(feature = "rawler")]
                 {
@@ -279,25 +318,26 @@ fn save_thumb(img: &RgbaImage, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let dynamic = DynamicImage::ImageRgba8(img.clone());
     let mut out = File::create(path)?;
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86);
-    enc.encode_image(&dynamic)?;
+    enc.encode_image(img)?;
     Ok(())
 }
 
-fn file_modified(path: &Path) -> Option<u64> {
-    std::fs::metadata(path)
+fn file_stamp(path: &Path) -> (u64, Option<u64>) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, None);
+    };
+    let modified = meta
+        .modified()
         .ok()
-        .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs());
+    (meta.len(), modified)
 }
 
-fn analyze_one(folder: &Path, name: &str) -> ImageEntry {
+fn analyze_one(folder: &Path, name: &str, size: u64, modified: Option<u64>) -> ImageEntry {
     let path = folder.join(name);
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let modified = file_modified(&path);
     let exif = read_exif(&path);
     let mut entry = ImageEntry {
         file_name: name.to_string(),
@@ -316,14 +356,18 @@ fn analyze_one(folder: &Path, name: &str) -> ImageEntry {
 
     match decode_preview(&path, THUMB_MAX) {
         Ok(preview) => {
-            entry.width = preview.width();
-            entry.height = preview.height();
-            let analysis = fit(preview.clone(), ANALYSIS_MAX).to_rgba8();
-            let (luma, r, b) = analyze_pixels(&analysis);
+            (entry.width, entry.height) =
+                image::image_dimensions(&path).unwrap_or((preview.width(), preview.height()));
+            let analysis = fit_ref(&preview, ANALYSIS_MAX);
+            let thumb = preview.into_rgba8();
+            let (luma, r, b) = if let Some(analysis) = analysis {
+                analyze_pixels(&analysis.into_rgba8())
+            } else {
+                analyze_pixels(&thumb)
+            };
             entry.luma = luma;
             entry.wb_r = r;
             entry.wb_b = b;
-            let thumb = preview.to_rgba8();
             let rel = format!("{THUMB_DIR}/{}", thumb_name(name));
             let abs = folder.join(PROJECT_DIR).join(&rel);
             if let Err(e) = save_thumb(&thumb, &abs) {
@@ -335,6 +379,9 @@ fn analyze_one(folder: &Path, name: &str) -> ImageEntry {
         Err(e) => {
             entry.error = Some(format!("preview: {e}"));
         }
+    }
+    if let Some(error) = &entry.error {
+        log::warn!("{}: {error}", path.display());
     }
     entry
 }
@@ -358,9 +405,6 @@ pub fn import_folder(
         .filter(|n| !n.starts_with('.') && supported_extension(Path::new(n)))
         .collect();
     names.sort_by(|a, b| crate::core::model::natural_cmp(a, b));
-    if names.is_empty() {
-        return Err(anyhow!("文件夹中没有支持的图像"));
-    }
 
     let mut previous: HashMap<String, ImageEntry> = HashMap::new();
     let mut seq = existing.unwrap_or_else(|| Sequence {
@@ -371,6 +415,48 @@ pub fn import_folder(
             .unwrap_or_else(|| "sequence".into()),
         ..Sequence::default()
     });
+    if names.is_empty() && seq.excluded_images.is_empty() {
+        return Err(anyhow!("文件夹中没有支持的图像"));
+    }
+    let excluded: std::collections::HashSet<&str> = seq
+        .excluded_images
+        .iter()
+        .map(|image| image.file_name.as_str())
+        .collect();
+    names.retain(|name| !excluded.contains(name.as_str()));
+    let project = folder.join(PROJECT_DIR);
+    let stamps: Vec<_> = names
+        .iter()
+        .map(|name| file_stamp(&folder.join(name)))
+        .collect();
+    let reusable = |old: &ImageEntry, stamp: (u64, Option<u64>)| {
+        (old.size, old.modified) == stamp
+            && old
+                .thumb
+                .as_ref()
+                .is_some_and(|t| project.join(t).is_file())
+    };
+    // Reopening an unchanged project needs neither a second copy of the entries
+    // nor a rewrite of the project file. Keep the existing edit and save timestamp.
+    if seq.images.len() == names.len()
+        && !seq.name.is_empty()
+        && seq
+            .images
+            .iter()
+            .zip(&names)
+            .zip(&stamps)
+            .all(|((old, name), &stamp)| old.file_name == *name && reusable(old, stamp))
+    {
+        seq.folder = folder;
+        if let Some(cb) = progress {
+            cb(
+                names.len(),
+                names.len(),
+                names.last().map(String::as_str).unwrap_or(""),
+            );
+        }
+        return Ok(seq);
+    }
     for im in seq.images.drain(..) {
         previous.insert(im.file_name.clone(), im);
     }
@@ -387,22 +473,11 @@ pub fn import_folder(
     let entries: Vec<ImageEntry> = analysis_pool().install(|| {
         names
             .par_iter()
-            .map(|name| {
-                let path = folder.join(name);
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let modified = file_modified(&path);
-                let reusable = previous.get(name).filter(|old| {
-                    old.size == size
-                        && old.modified == modified
-                        && old
-                            .thumb
-                            .as_ref()
-                            .is_some_and(|t| folder.join(PROJECT_DIR).join(t).exists())
-                });
-                let entry = if let Some(old) = reusable {
-                    old.clone()
-                } else {
-                    analyze_one(&folder, name)
+            .zip(&stamps)
+            .map(|(name, &stamp)| {
+                let entry = match previous.get(name).filter(|old| reusable(old, stamp)) {
+                    Some(old) => old.clone(),
+                    None => analyze_one(&folder, name, stamp.0, stamp.1),
                 };
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Some(cb) = progress {
@@ -414,8 +489,7 @@ pub fn import_folder(
     });
 
     seq.images = entries;
-    seq.images
-        .sort_by(|a, b| crate::core::model::natural_cmp(&a.file_name, &b.file_name));
+    // Indexed parallel collection preserves the sorted filename order.
     seq.save()?;
     Ok(seq)
 }
@@ -438,6 +512,38 @@ pub fn thumb_abs_path(folder: &Path, rel: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_frames_survive_rescan_and_can_be_restored_with_edits() {
+        let folder =
+            std::env::temp_dir().join(format!("timelapse-exclusion-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["IMG_01.png", "IMG_02.png"] {
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([80, 120, 160, 255]))
+                .save(folder.join(name))
+                .unwrap();
+        }
+        let mut seq = import_folder(&folder, None, None).unwrap();
+        seq.images[0].adj.exposure = 1.25;
+        seq.images[0].keyframe = true;
+        assert_eq!(seq.exclude_image(0).as_deref(), Some("IMG_01.png"));
+        seq.save().unwrap();
+        assert!(folder.join("IMG_01.png").is_file());
+        let mut seq = import_folder(&folder, Sequence::load(&folder).unwrap(), None).unwrap();
+        assert_eq!(seq.images.len(), 1);
+        assert_eq!(seq.excluded_images.len(), 1);
+        assert_eq!(seq.restore_excluded(), 1);
+        assert_eq!(seq.images[0].file_name, "IMG_01.png");
+        assert_eq!(seq.images[0].adj.exposure, 1.25);
+        assert!(seq.images[0].keyframe);
+        seq.exclude_image(0);
+        seq.exclude_image(0);
+        seq.save().unwrap();
+        let seq = import_folder(&folder, Sequence::load(&folder).unwrap(), None).unwrap();
+        assert!(seq.images.is_empty());
+        assert_eq!(seq.excluded_images.len(), 2);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn camera_ev_matches_stops() {

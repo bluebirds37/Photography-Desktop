@@ -1,17 +1,17 @@
 //! Frame rendering and ffmpeg encoding.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::Sender;
-use image::{imageops, DynamicImage, RgbaImage};
+use image::{imageops, DynamicImage, ImageEncoder, RgbaImage};
 use rayon::prelude::*;
 
 use crate::core::analysis::decode_full;
-use crate::core::image_pipeline::{develop, sharpen, ToneTable};
+use crate::core::image_pipeline::{develop_owned, sharpen, ToneTable};
 use crate::core::model::{OutputCodec, OutputFormat, RateControl, RenderSettings, Sequence};
 
 #[derive(Clone, Debug)]
@@ -39,7 +39,10 @@ pub fn fit_to_canvas(img: &DynamicImage, width: u32, height: u32) -> RgbaImage {
     let nh = (h as f32 * scale).round().max(1.0) as u32;
     let resized = img
         .resize_exact(nw, nh, imageops::FilterType::Lanczos3)
-        .to_rgba8();
+        .into_rgba8();
+    if nw == width && nh == height {
+        return resized;
+    }
     let x = (nw.saturating_sub(width)) / 2;
     let y = (nh.saturating_sub(height)) / 2;
     imageops::crop_imm(&resized, x, y, width, height).to_image()
@@ -53,17 +56,23 @@ fn develop_frame(
 ) -> Result<RgbaImage> {
     let im = &seq.images[index];
     let path = im.path(&seq.folder);
-    let src = decode_full(&path)?;
+    let src = if crate::core::analysis::is_jpeg(&path) && im.width > 0 && im.height > 0 {
+        let scale = (settings.width as f32 / im.width as f32)
+            .max(settings.height as f32 / im.height as f32);
+        let target = (scale * im.width.max(im.height) as f32).ceil() as u32;
+        crate::core::analysis::decode_jpeg_scaled(&path, target)?
+    } else {
+        decode_full(&path)?
+    };
     let mut adj = im.adj.clone();
     if !settings.deflicker {
         adj.deflicker = 0.0;
     }
-    let mut out = develop(&src, &adj, None, table);
-    out = fit_to_canvas(
-        &DynamicImage::ImageRgba8(out),
-        settings.width,
-        settings.height,
-    );
+    let cropped = super::grade::crop(src, &adj);
+    adj.crop = 0.;
+    adj.angle = 0.;
+    let canvas = fit_to_canvas(&cropped, settings.width, settings.height);
+    let mut out = develop_owned(DynamicImage::ImageRgba8(canvas), &adj, table);
     if settings.sharpen > 0.0 {
         sharpen(&mut out, settings.sharpen);
     }
@@ -82,7 +91,7 @@ pub fn preview_frame(
         .get(index)
         .ok_or_else(|| anyhow!("frame {index} out of range"))?;
     let src = crate::core::analysis::decode_preview(&im.path(&seq.folder), max_dim)?;
-    Ok(develop(&src, &im.adj, Some(max_dim), table))
+    Ok(develop_owned(src, &im.adj, table))
 }
 
 fn output_path(seq: &Sequence, settings: &RenderSettings) -> PathBuf {
@@ -95,6 +104,23 @@ fn output_path(seq: &Sequence, settings: &RenderSettings) -> PathBuf {
     };
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
     seq.folder.join(format!("{}_{}.{}", seq.name, stamp, ext))
+}
+
+struct RenderLock {
+    _file: std::fs::File,
+}
+
+impl RenderLock {
+    fn acquire(dir: &Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("render.lock"))?;
+        file.try_lock().context("当前项目已在渲染")?;
+        Ok(Self { _file: file })
+    }
 }
 
 fn frame_dir(seq: &Sequence) -> PathBuf {
@@ -118,12 +144,27 @@ pub fn render_sequence(
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let ffmpeg = find_ffmpeg().ok_or_else(|| anyhow!("未找到 ffmpeg，请安装并加入 PATH"))?;
     let dir = frame_dir(seq);
-    // Only touch our own work directory.
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     std::fs::create_dir_all(&dir)?;
+    let _lock = RenderLock::acquire(&dir)?;
+    let manifest = dir.join("manifest.json");
+    let signature = serde_json::to_vec(&(settings, &seq.images))?;
+    if std::fs::read(&manifest).ok().as_ref() != Some(&signature) {
+        for file in std::fs::read_dir(&dir)? {
+            let path = file?.path();
+            if path.extension().is_some_and(|ext| ext == "png")
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("frame_")
+            {
+                std::fs::remove_file(path)?;
+            }
+        }
+        std::fs::write(&manifest, signature)?;
+    }
 
     if settings.write_xmp {
         let _ = tx.send(RenderEvent::Stage("写入 XMP".into()));
@@ -144,41 +185,57 @@ pub fn render_sequence(
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow!("cancelled"));
             }
-            let frame = if blur {
-                let mut acc: Option<RgbaImage> = None;
-                let mut weight_sum = 0.0f32;
-                let half = blur_frames / 2;
-                for k in 0..blur_frames {
-                    let src_idx = i.saturating_add(k).saturating_sub(half).min(total - 1);
-                    if src_idx == i && k != half {
-                        continue;
-                    }
-                    let w = if src_idx == i { 2.0 } else { 1.0 };
-                    let f = develop_frame(seq, src_idx, &table, settings)?;
-                    match &mut acc {
-                        None => {
-                            acc = Some(f);
-                            weight_sum = w;
-                        }
-                        Some(a) => {
-                            let new_sum = weight_sum + w;
-                            for (p, q) in a.pixels_mut().zip(f.pixels()) {
-                                for c in 0..3 {
-                                    p[c] = ((p[c] as f32 * weight_sum + q[c] as f32 * w) / new_sum)
-                                        .clamp(0.0, 255.0)
-                                        as u8;
-                                }
-                            }
-                            weight_sum = new_sum;
-                        }
-                    }
-                }
-                acc.unwrap_or(develop_frame(seq, i, &table, settings)?)
-            } else {
-                develop_frame(seq, i, &table, settings)?
-            };
             let path = dir.join(format!("frame_{:06}.png", i + 1));
-            frame.save(&path)?;
+            if !path.exists() {
+                let frame = if blur {
+                    let mut acc: Option<RgbaImage> = None;
+                    let mut weight_sum = 0.0f32;
+                    let half = blur_frames / 2;
+                    for k in 0..blur_frames {
+                        let src_idx = i.saturating_add(k).saturating_sub(half).min(total - 1);
+                        if src_idx == i && k != half {
+                            continue;
+                        }
+                        let w = if src_idx == i { 2.0 } else { 1.0 };
+                        let f = develop_frame(seq, src_idx, &table, settings)?;
+                        match &mut acc {
+                            None => {
+                                acc = Some(f);
+                                weight_sum = w;
+                            }
+                            Some(a) => {
+                                let new_sum = weight_sum + w;
+                                for (p, q) in a.pixels_mut().zip(f.pixels()) {
+                                    for c in 0..3 {
+                                        p[c] = ((p[c] as f32 * weight_sum + q[c] as f32 * w)
+                                            / new_sum)
+                                            .clamp(0.0, 255.0)
+                                            as u8;
+                                    }
+                                }
+                                weight_sum = new_sum;
+                            }
+                        }
+                    }
+                    acc.context("运动模糊帧为空")?
+                } else {
+                    develop_frame(seq, i, &table, settings)?
+                };
+                let temp = path.with_extension("tmp");
+                let file = std::io::BufWriter::new(std::fs::File::create(&temp)?);
+                image::codecs::png::PngEncoder::new_with_quality(
+                    file,
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::Sub,
+                )
+                .write_image(
+                    frame.as_raw(),
+                    frame.width(),
+                    frame.height(),
+                    image::ExtendedColorType::Rgba8,
+                )?;
+                std::fs::rename(temp, path)?;
+            }
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
             if n % 5 == 0 || n == total {
                 let _ = tx.send(RenderEvent::Progress {
@@ -191,14 +248,7 @@ pub fn render_sequence(
         })
     });
 
-    if let Err(e) = result {
-        if e.to_string() == "cancelled" {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(anyhow!("已取消"));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(e);
-    }
+    result?;
 
     let frames_keep = if settings.export_frames {
         let target = seq
@@ -209,7 +259,9 @@ pub fn render_sequence(
         std::fs::create_dir_all(&target)?;
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
-            std::fs::copy(entry.path(), target.join(entry.file_name()))?;
+            if entry.path().extension().is_some_and(|ext| ext == "png") {
+                std::fs::copy(entry.path(), target.join(entry.file_name()))?;
+            }
         }
         Some(target)
     } else {
@@ -221,16 +273,21 @@ pub fn render_sequence(
         // Still encode; Export frames is an additional output.
     }
     let _ = tx.send(RenderEvent::Stage("编码视频".into()));
-    let ffmpeg = find_ffmpeg().ok_or_else(|| anyhow!("未找到 ffmpeg，请安装并加入 PATH"))?;
-    if let Err(e) = encode(&ffmpeg, &dir, settings, &out, cancel.clone(), tx.clone()) {
-        if !settings.export_frames {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+    let temp = out.with_extension(format!(
+        "part.{}",
+        out.extension().and_then(|s| s.to_str()).unwrap_or("mp4")
+    ));
+    if let Err(e) = encode(&ffmpeg, &dir, settings, &temp, cancel.clone(), tx.clone()) {
+        let _ = std::fs::remove_file(&temp);
         return Err(e);
     }
+    std::fs::rename(temp, &out)?;
 
     if !settings.export_frames {
-        let _ = std::fs::remove_dir_all(&dir);
+        for i in 1..=total {
+            let _ = std::fs::remove_file(dir.join(format!("frame_{i:06}.png")));
+        }
+        let _ = std::fs::remove_file(manifest);
     }
     let _ = tx.send(RenderEvent::Finished {
         output: out,
@@ -301,7 +358,7 @@ fn encode(
     tx: Sender<RenderEvent>,
 ) -> Result<()> {
     let pattern = dir.join("frame_%06d.png");
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = crate::core::ffmpeg::command(ffmpeg);
     cmd.arg("-y")
         .arg("-hide_banner")
         .arg("-loglevel")
@@ -324,6 +381,7 @@ fn encode(
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(anyhow!("已取消"));
         }
         match child.try_wait()? {

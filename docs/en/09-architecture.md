@@ -104,7 +104,7 @@ flowchart TD
     E --> F{Editing}
     F -->|sliders| G[Adjustments]
     F -->|HG| H[exposure / temperature]
-    F -->|transition| I[10-column interpolation]
+    F -->|transition| I[Creative adjustment interpolation]
     F -->|deflicker| J[deflicker EV]
     G --> K[Preview / render]
     H --> K

@@ -59,14 +59,18 @@ impl Default for ToneTable {
 
 /// Resize to fit within `max_dim`, preserving aspect ratio (no upscaling).
 pub fn fit(img: DynamicImage, max_dim: u32) -> DynamicImage {
+    fit_ref(&img, max_dim).unwrap_or(img)
+}
+
+pub(crate) fn fit_ref(img: &DynamicImage, max_dim: u32) -> Option<DynamicImage> {
     let (w, h) = (img.width(), img.height());
     if w <= max_dim && h <= max_dim {
-        return img;
+        return None;
     }
     let scale = max_dim as f32 / w.max(h) as f32;
     let nw = (w as f32 * scale).round().max(1.0) as u32;
     let nh = (h as f32 * scale).round().max(1.0) as u32;
-    img.resize_exact(nw, nh, imageops::FilterType::Triangle)
+    Some(img.resize_exact(nw, nh, imageops::FilterType::Triangle))
 }
 
 fn tone_curve(v: f32, contrast: f32, blacks: f32, whites: f32) -> f32 {
@@ -95,11 +99,50 @@ pub fn develop(
     max_dim: Option<u32>,
     table: &ToneTable,
 ) -> RgbaImage {
-    let source = match max_dim {
-        Some(m) => fit(img.clone(), m),
-        None => img.clone(),
-    };
-    let mut out = source.to_rgba8();
+    let source = max_dim
+        .and_then(|m| fit_ref(img, m))
+        .unwrap_or_else(|| img.clone());
+    develop_owned(source, adj, table)
+}
+
+pub(crate) fn develop_owned(
+    source: DynamicImage,
+    adj: &Adjustments,
+    table: &ToneTable,
+) -> RgbaImage {
+    let mut out = super::grade::crop(source, adj).into_rgba8();
+    if adj.is_identity() {
+        return out;
+    }
+    // Without cross-channel adjustments, each output channel depends only on
+    // its own input byte. Run the exact same pipeline once for all 256 values.
+    let independent = adj.highlights.abs() <= 0.01
+        && adj.shadows.abs() <= 0.01
+        && adj.saturation == 0.0
+        && adj.vibrance == 0.0
+        && adj.hsl.iter().flatten().all(|&v| v == 0.0)
+        && adj.shadow_sat == 0.0
+        && adj.mid_sat == 0.0
+        && adj.light_sat == 0.0;
+    if independent && out.width() as u64 * out.height() as u64 > 256 {
+        let mut ramp = RgbaImage::from_fn(256, 1, |x, _| image::Rgba([x as u8; 4]));
+        adjust_colors(&mut ramp, adj, table);
+        let lookup = ramp.as_raw();
+        for pixel in out.pixels_mut() {
+            pixel[0] = lookup[4 * pixel[0] as usize];
+            pixel[1] = lookup[4 * pixel[1] as usize + 1];
+            pixel[2] = lookup[4 * pixel[2] as usize + 2];
+            pixel[3] = 255;
+        }
+    } else {
+        adjust_colors(&mut out, adj, table);
+    }
+    super::grade::finish(&mut out, adj);
+    out
+}
+
+fn adjust_colors(out: &mut RgbaImage, adj: &Adjustments, table: &ToneTable) {
+    let grade = super::grade::Grade::new(adj);
     let ev = adj.total_ev();
     let exp_gain = ev.exp2();
     let temp = (adj.temperature / 100.0).clamp(-1.5, 1.5);
@@ -113,15 +156,11 @@ pub fn develop(
     let whites = adj.whites;
     let saturation = 1.0 + adj.saturation / 100.0;
     let vibrance = adj.vibrance / 100.0;
-    let identity = adj.is_identity();
 
     for px in out.pixels_mut() {
         let r = table.to_linear[px[0] as usize];
         let g = table.to_linear[px[1] as usize];
         let b = table.to_linear[px[2] as usize];
-        if identity {
-            continue;
-        }
 
         let mut r = r * exp_gain * r_gain;
         let mut g = g * exp_gain * g_gain;
@@ -138,11 +177,11 @@ pub fn develop(
                 b *= f;
             }
             if shadows.abs() > 0.01 {
-                let w = 1.0 / (1.0 + 6.0 * l);
-                let lift = shadows * 0.12 * w;
-                r += lift;
-                g += lift;
-                b += lift;
+                // Lift near-black detail without adding a grey offset to pure black.
+                let gain = 1.0 + shadows * 1.8 * (l / (l + 0.008)) / (1.0 + 8.0 * l);
+                r *= gain;
+                g *= gain;
+                b *= gain;
             }
         }
 
@@ -164,12 +203,12 @@ pub fn develop(
             sb = l + (sb - l) * sat;
         }
 
+        [sr, sg, sb] = grade.color([sr, sg, sb]);
         px[0] = table.encode(srgb_to_linear(sr.clamp(0.0, 1.0)));
         px[1] = table.encode(srgb_to_linear(sg.clamp(0.0, 1.0)));
         px[2] = table.encode(srgb_to_linear(sb.clamp(0.0, 1.0)));
         px[3] = 255;
     }
-    out
 }
 
 /// Mean luma plus gray-world channel means from a preview (sRGB domain).
@@ -249,6 +288,44 @@ mod tests {
             &t,
         );
         assert!(out.get_pixel(0, 0)[0] > 130);
+    }
+
+    #[test]
+    fn channel_lookup_matches_pixel_pipeline() {
+        let source = RgbaImage::from_fn(256, 2, |x, y| {
+            Rgba([x as u8, 255 - x as u8, (x * 37) as u8, y as u8])
+        });
+        let table = ToneTable::new();
+        let adj = Adjustments {
+            exposure: -0.55,
+            temperature: 23.,
+            tint: 8.,
+            contrast: 12.,
+            curve_lights: 7.,
+            ..Default::default()
+        };
+        let mut expected = source.clone();
+        adjust_colors(&mut expected, &adj, &table);
+        assert_eq!(
+            develop_owned(DynamicImage::ImageRgba8(source), &adj, &table),
+            expected
+        );
+    }
+
+    #[test]
+    fn shadow_lift_preserves_black() {
+        let image =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255])));
+        let grade = Adjustments {
+            shadows: 45.,
+            ..Default::default()
+        };
+        assert_eq!(
+            develop(&image, &grade, None, &ToneTable::new())
+                .get_pixel(0, 0)
+                .0,
+            [0, 0, 0, 255]
+        );
     }
 
     #[test]

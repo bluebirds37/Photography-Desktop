@@ -10,13 +10,13 @@ A standalone timelapse post-production suite built with **Rust + GPUI**. It comb
 
 - **Sequence import** for JPEG / PNG / TIFF / DNG / CR2 / CR3 / NEF / ARW / RAF / ORF / RW2 / SRW / PEF, with EXIF parsing and natural or capture-time ordering.
 - **RAW handling**: embedded JPEG previews for fast thumbnails and analysis; supported raw files are demosaiced with pure-Rust `rawler`, with automatic fallback to the embedded preview.
-- **Keyframes**: mark/unmark, previous/next keyframe, first/last shortcuts, automatic keyframing while editing.
+- **Keyframes**: choose a target count for automatic selection, mark frames manually, navigate between keys or mark frames while editing.
 - **Holy Grail wizard**: compensates exposure/brightness steps during day-to-night shoots. Offset, stretch, rotate and initial smoothing controls, plus a 352-evaluation auto-optimizer.
-- **Auto transition**: linear or smooth interpolation of all ten creative columns — exposure, temperature, tint, contrast, highlights, shadows, whites, blacks, saturation and vibrance — between keyframes.
+- **Auto transition**: interpolate creative adjustments including HSL, curves and composition between keyframes.
 - **Visual deflicker**: renders graded thumbnails, measures luminance, applies LOESS smoothing and writes EV corrections. Accuracy, smoothing, multi-pass and constant modes.
 - **XMP sidecars**: Adobe Camera Raw compatible `crs:*` fields plus this project's workflow markers; unrelated metadata in existing sidecars is preserved.
 - **Rendering**: parallel frame rendering, 1080p/4K/vertical, 24/25/30/60 fps, H.264/H.265/ProRes. Advanced export supports CRF quality mode or target bitrate (VBR), fast/balanced/high-quality encoder presets, motion blur, sharpening and optional frame export.
-- **Managed FFmpeg**: first launch imports a system FFmpeg; Windows can also install a fast mirror build. Settings can download the latest build, install from an archive, switch and uninstall versions.
+- **Video components**: use the system FFmpeg directly. Windows installs it automatically when missing.
 - **Dark chrome**: custom titlebar with native window controls (minimize/maximize/close).
 - **Project persistence**: `.lrtassist/project.json` and thumbnail cache under `.lrtassist/thumbs`.
 - **Headless CLI** (`tlcore`) for batch processing, automated tests and CI rendering.
@@ -27,12 +27,12 @@ Requirements:
 
 - macOS 11+ or Windows 10/11 (64-bit)
 - Stable Rust (when building from source)
-- FFmpeg is optional; the app imports a system build on first launch, and Windows can install one automatically
+- Windows can install FFmpeg automatically. Install a system build on macOS or Linux.
 
-Download a prebuilt bundle (macOS 11+ arm64) or build from source:
+Download a prebuilt package or build from source:
 
-- [Releases](https://github.com/bluebirds37/Photography-Desktop/releases/latest): app bundle `Timelapse-Assistant-*-macos-arm64.zip` and the `tlcore` CLI
-- The app is unsigned; on first launch use right-click → Open. For Windows and Linux, build from source below
+- [Windows x64](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.1) · [macOS arm64](https://github.com/bluebirds37/Photography-Desktop/releases/tag/v0.1.0)
+- The macOS app is unsigned. Right-click and choose Open on first launch.
 
 Build from source:
 
@@ -71,7 +71,7 @@ tlcore render ./.demo ./out.mp4
 ## Recommended workflow
 
 1. **Open a folder**: every frame is analyzed and thumbnailed.
-2. **Mark keyframes**: editing a slider auto-marks the current frame unless disabled.
+2. **Mark keyframes**: enter a count in Tools and select Auto mark. The Adjust tab also supports marking frames while editing.
 3. **Holy Grail wizard**: auto-optimize or apply manual parameters to flatten camera exposure steps.
 4. **Grade keyframes**: set exposure, temperature, contrast and other creative parameters at the first and last keyframes.
 5. **Auto transition**: interpolate all creative columns between keyframes.
@@ -81,11 +81,11 @@ tlcore render ./.demo ./out.mp4
 
 ## UI
 
-- **Top bar**: open folder, save, rescan, workflow status, FFmpeg status, render, settings.
-- **Left panel**: sequence list with thumbnails, exposure correction, luminance and keyframe markers.
+- **Top bar**: open folder, save, rescan, workflow status, render and settings.
+- **Left panel**: search filenames, browse thumbnails, exclude or restore images.
 - **Center**: preview, luminance/exposure curves, keyframe markers, playback and frame navigation.
 - **Right panel**: Adjust, Tools and Render pages; Settings opens as a modal from the top-right gear.
-- **Settings**: install, import, switch and uninstall FFmpeg components.
+- **Settings**: agent API, video components and keyboard shortcuts. Press Ctrl + / for the shortcut overview.
 
 ## Documentation
 
@@ -110,9 +110,9 @@ Each version is stored in `components/ffmpeg/<version>/` with `ffmpeg` (`ffmpeg.
 
 First launch:
 
-1. Import a system FFmpeg from `PATH` or common install directories when available; it is copied into the store and selected on every platform.
-2. If none is found: Windows installs FFmpeg 4.1.0 from a fast mirror, falling back to the latest official essentials build; macOS does not download and prompts you to import one in Settings.
-3. Settings can download the latest build, install from ZIP/TGZ, import a system copy, switch, uninstall or fall back to system FFmpeg.
+1. Use the system FFmpeg directly from PATH or a common installation directory.
+2. On Windows, missing FFmpeg triggers a mirror download with an official fallback.
+3. Windows Settings supports downloading, installing from ZIP/TGZ, switching and uninstalling managed builds.
 
 ## CLI
 

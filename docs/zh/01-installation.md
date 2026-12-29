@@ -14,7 +14,7 @@
 | 内存 | 建议 8 GB 以上；4K 序列与多遍去闪烁会占用更多 |
 | 磁盘 | 程序约 30 MB；缩略图与渲染中间帧另计 |
 | 构建工具 | Rust stable（2021 edition）与 C/C++ 链接器 |
-| FFmpeg | 不要求预装。首次运行会导入系统版本或引导安装 |
+| FFmpeg | 直接使用系统版本，Windows 缺失时自动安装 |
 | 显示 | 窗口默认 1480×920，最小 1180×720 |
 
 > 截图中的界面为深色主题，窗口标题栏由程序自绘，仅保留系统的最小化 / 最大化 / 关闭按钮。
@@ -96,10 +96,10 @@ target/release/timelapse_assistant "/Volumes/SSD/sunset" --frame 91
 首次启动会检查 FFmpeg：
 
 1. 先在 `PATH` 与常见安装目录（`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`）中查找；
-2. 找到系统 FFmpeg 时导入到组件目录并选中（所有平台都会复制可执行文件）；
-3. 都没有时：Windows 先尝试镜像快速安装，失败后回退官方源；macOS 不自动下载，会提示在设置中导入。
+2. 找到系统 FFmpeg 时直接使用。
+3. Windows 缺少 FFmpeg 时自动安装，macOS 和 Linux 请安装系统版本。
 
-顶部栏右侧的 FFmpeg 状态胶囊会显示「FFmpeg <版本>」「FFmpeg 系统」或「需要 FFmpeg」。点击胶囊即可打开设置弹窗；详细流程见 [设置与 FFmpeg 组件](07-settings-ffmpeg.md)。
+点击右上角齿轮，在「视频组件」中查看来源和版本。
 
 ![设置弹窗中的 FFmpeg 卡片](../assets/screenshots/settings.png)
 
@@ -148,7 +148,7 @@ target/release/timelapse_assistant "/Volumes/SSD/sunset" --frame 91
 1. 启动后能看到空状态卡片与顶部「打开文件夹」按钮；
 2. 打开一个包含至少 10 张 JPEG 的目录，左侧出现缩略图列表；
 3. 中央显示当前帧，下方出现亮度 / 曝光曲线；
-4. 顶部 FFmpeg 胶囊为绿色（「FFmpeg 系统」或带版本号）；
+4. 「设置 → 视频组件」显示可执行文件路径。
 5. 点击右侧「调整」页任意滑块，状态栏 EV 数值发生变化；
 6. 关闭程序后重新打开同一目录，调整与关键帧仍然存在。
 

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](../zh/04-adjustments.md) · [Documentation home](README.md)
 
-The **Adjust** tab edits exposure, white balance and tone for the **current frame**. Every frame owns ten creative parameters plus one EV correction written by the deflicker engine. Auto transition can connect these values into a smooth curve between keyframes.
+The **Adjust** tab edits exposure, white balance and tone for the **current frame**. Every frame owns creative parameters plus one EV correction written by the deflicker engine. Auto transition can connect these values into a smooth curve between keyframes.
 
 ![Adjust panel](../assets/screenshots/adjust.png)
 
@@ -22,36 +22,21 @@ The **Adjust** tab edits exposure, white balance and tone for the **current fram
 | Vibrance | −100 … +100 | 1 | 0 | Weighted toward low-saturation areas |
 | Deflicker | Written by Tools | — | 0 | Read-only per-frame EV correction; not edited here |
 
-The UI is split into three cards:
-
-1. **Exposure & white balance**: exposure, temperature, tint;
-2. **Tone**: contrast, highlights, shadows, whites, blacks;
-3. **Colour**: saturation, vibrance.
+Additional cards cover detail, HSL, curves, colour grading, effects and composition. Copy adjustments, select a target frame and paste to transfer the grade while retaining the target’s deflicker correction.
 
 ## 4.2 Interaction
 
 ### Sliders
 
-Each parameter track has 48 segments:
-
-- **Click a segment**: jump to the value represented by that segment. Tick marks sit at 25% / 50% / 75%, and a white round handle shows the current position;
-- **`−` / `+` buttons**: fine-step by the step size, clamped to the range;
-- The value on the right updates live. Exposure uses two decimals (`+0.35`); all others use integers (`+12`);
-- Modified parameters are bright; unmodified ones are grey.
-
-> Because the track has only 48 segments, a click lands on the value for that segment and may not fall exactly on the step grid. Use `−` / `+` for exact values.
+Click the track to set a value. Use − / + for precise steps. Exposure shows two decimal places and rotation shows one.
 
 ### Reset
 
-**Reset** restores the current frame's ten creative parameters (`exposure` through `vibrance`). It does **not** clear:
+Reset restores all adjustments on the current frame, including deflicker, and keeps its keyframe marker.
 
-- The deflicker correction;
-- The keyframe flag;
-- Adjustments on other frames.
+### Mark on edit
 
-### Auto keyframe
-
-**Auto keyframe** at the top-right of the Adjust tab is on by default. While on, any slider or stepper action marks the current frame as a keyframe. While off, edits affect only the current frame and leave its keyframe state unchanged.
+**Mark on edit** at the top-right of the Adjust tab is on by default. While on, any slider or stepper action marks the current frame as a keyframe. While off, edits affect only the current frame and leave its keyframe state unchanged.
 
 Recommendations:
 
@@ -121,7 +106,7 @@ See [CLI and file formats](08-cli-and-files.md) for the complete schema and pres
 
 1. **Compensate before creating**: run Holy Grail first to remove exposure steps from capture;
 2. **Set the look at both ends**: grade the first frame's exposure, temperature and tone, then the last frame;
-3. **Mark keyframes**: with Auto keyframe on, the above edits already did this;
+3. **Mark keyframes**: with Mark on edit on, the above edits already did this;
 4. **Add middle anchors**: place keyframes at points where the light changes significantly;
 5. **Apply transition**: choose smooth or linear on the Tools tab and click **Apply auto transition**;
 6. **Deflicker**: run visual deflicker on the graded sequence;
@@ -133,7 +118,7 @@ See [CLI and file formats](08-cli-and-files.md) for the complete schema and pres
 ## 4.6 Acceptance checks
 
 - Clicking any slider updates the value on the right and the EV in the status bar;
-- **Reset** returns all ten parameters to 0 while keyframe and deflicker values stay;
+- **Reset** clears adjustments and deflicker while keeping the keyframe marker;
 - With auto keyframe off, editing a middle frame does not change the keyframe count;
 - Switching to another frame and back preserves values;
 - Closing and reopening the project preserves values and keyframes;

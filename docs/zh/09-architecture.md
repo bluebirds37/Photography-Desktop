@@ -104,7 +104,7 @@ flowchart TD
     E --> F{编辑}
     F -->|滑杆| G[Adjustments]
     F -->|HG| H[exposure / temperature]
-    F -->|过渡| I[10 列插值]
+    F -->|过渡| I[调色参数插值]
     F -->|去闪烁| J[deflicker EV]
     G --> K[预览 / 渲染]
     H --> K

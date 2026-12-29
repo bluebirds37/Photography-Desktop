@@ -2,34 +2,13 @@
 
 **English** · [简体中文](../zh/07-settings-ffmpeg.md) · [Documentation home](README.md)
 
-Settings is a modal dialog opened from the gear in the top-right or from the FFmpeg pill. It holds only app-level configuration — currently installing, importing, switching and uninstalling FFmpeg. Image adjustments and render settings remain on the right-hand tabs, so they never mix.
+## 7.1 Global settings
 
-![Settings dialog](../assets/screenshots/settings.png)
+Open Settings from the gear. Configure the agent endpoint, model and API key and test the connection. Search shortcuts by action, group or key, click a binding to record a new combination and save. Ctrl + / opens the overview directly.
 
-## 7.1 Dialog layout
+## 7.2 Video components
 
-| Region | Content |
-|--------|---------|
-| Header | Settings icon, title **Settings**, subtitle "App preferences and FFmpeg components", close button |
-| Left main card | Current FFmpeg state and install / import / download / switch actions |
-| Right cards | Version list, component path, system fallback notes |
-| Backdrop | Dimmed overlay; click to close |
-
-- The modal is 712 px wide and at most 748 px tall; content scrolls internally;
-- Close with the backdrop or the `×` in the top-right;
-- Opening Settings does not interrupt an import or render, though some actions are mutually exclusive.
-
-## 7.2 FFmpeg state
-
-The top pill and the Settings card show one of three states:
-
-| Display | Meaning |
-|---------|---------|
-| `FFmpeg <version>` | A managed version in the component store is active |
-| `FFmpeg system` | FFmpeg from `PATH` or a common location is active |
-| `FFmpeg required` | No usable executable found |
-
-Colours: green means available, red means missing, yellow means installing.
+Check the active build, source, executable path and installed versions. Windows offers downloads and archive installation. Progress appears in Settings and the status bar.
 
 ## 7.3 Component store
 
@@ -76,40 +55,9 @@ The first usable executable wins.
 
 ## 7.4 Platform differences
 
-| Capability | Windows | macOS |
-|------------|---------|-------|
-| First-run auto-install | Yes: imports a system build, otherwise mirror first with official fallback | Imports a system build; does not download when missing and prompts manual import |
-| Import system FFmpeg | Yes, copies into the store | Yes, copies into the store |
-| Download latest | Yes | Supported, but builds target Windows primarily |
-| Install from archive | ZIP / TGZ | ZIP / TGZ |
-| Switch managed version | Yes | Yes |
-| Fall back to system | Yes | Yes |
-| Uninstall managed version | Yes | Yes |
-
-> On macOS, a system FFmpeg found on first run is also copied into the store and selected; you can switch back to the system build in the version list afterwards. If the store is not writable, it falls back to the temporary directory.
+On startup Windows tries the mirror and official source if FFmpeg is missing. A failed installation is retried on the next launch. macOS and Linux use the system build.
 
 ## 7.5 Actions
-
-### Auto-install (first run)
-
-On both Windows and macOS, the first launch:
-
-1. Looks for system FFmpeg and imports/selects it if found;
-2. Otherwise: Windows downloads the fast mirror package and falls back to the latest official essentials build; macOS does not download and prompts you to import one in Settings;
-3. Writes `versions.json` and selects the new version (or records the failed attempt so it is not repeated on every launch).
-
-During install the pill reads **Installing FFmpeg**, and the status bar and card show stages and download progress.
-
-### Import system FFmpeg
-
-**Import system**:
-
-- Searches `PATH` and common locations;
-- Copies `ffmpeg`, `ffprobe` and adjacent DLLs into the component store;
-- Parses the version from `ffmpeg -version`;
-- Selects the imported version on success.
-
-Useful when the system already has FFmpeg but you want a pinned or isolated build.
 
 ### Download latest
 
@@ -130,13 +78,9 @@ Useful for offline machines or custom builds.
 
 Each managed version has a **Use** action. Switching only changes the selection in `versions.json`; files are not moved. New renders use the new version; a render already running is unaffected.
 
-### Fall back to system FFmpeg
-
-**Use system** clears the managed selection. Lookup then falls back to the system executable. If none exists, the state becomes **FFmpeg required**.
-
 ### Uninstall a version
 
-**Uninstall** removes the directory and the manifest entry. The currently active version cannot be uninstalled; switch to another version or to the system build first.
+**Uninstall** removes the directory and the manifest entry. Removing the active version selects another available build.
 
 ## 7.6 CLI equivalents
 
@@ -169,7 +113,7 @@ See [CLI and file formats](08-cli-and-files.md).
 
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
-| State stays **FFmpeg required** | No system FFmpeg and auto-install failed | Install Homebrew FFmpeg then **Import system**, or install from an archive |
+| State stays **FFmpeg required** | No system FFmpeg and auto-install failed | Install FFmpeg and restart, or install from an archive |
 | Download stalls | Network unreachable or mirror timeout | Retry later, or use **Install from archive** |
 | Old version after switching | A render process still holds the old binary | Restart the app; check the selection in `versions.json` |
 | Uninstall refuses | The version is active | Switch to another version first |
